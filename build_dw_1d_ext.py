@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+from pathlib import Path
+
+import torch
+from torch.utils.cpp_extension import include_paths, library_paths, load
+
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_BUILD_DIR = ROOT / ".torch_build" / "p3d_ext"
+DEFAULT_OUTPUT = DEFAULT_BUILD_DIR / "p3d_ext.so"
+DEFAULT_CUDA_FLAGS = [
+    "-O3",
+    "--use_fast_math",
+    "-arch=sm_89",
+    "-DUSE_CUDA",
+    "--threads",
+    "0",
+]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Build the p3d CUDA extension with PyTorch's extension loader."
+    )
+    parser.add_argument(
+        "--build-dir",
+        type=Path,
+        default=DEFAULT_BUILD_DIR,
+        help="Directory where Ninja files and object files are written.",
+    )
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="Delete the build directory before compiling.",
+    )
+    parser.add_argument(
+        "--max-jobs",
+        type=int,
+        default=None,
+        help="Override Ninja parallelism via MAX_JOBS.",
+    )
+    parser.add_argument(
+        "--show-env",
+        action="store_true",
+        help="Print the active torch/CUDA build environment before compiling.",
+    )
+    parser.add_argument(
+        "--print-output",
+        action="store_true",
+        help="Print the expected shared-library path before compiling.",
+    )
+    return parser.parse_args()
+
+
+def show_env(build_dir: Path) -> None:
+    print(f"python: {os.sys.executable}")
+    print(f"torch: {torch.__version__}")
+    print(f"torch cuda: {torch.version.cuda}")
+    print(f"build dir: {build_dir}")
+    print("include paths:")
+    for path in include_paths():
+        print(f"  {path}")
+    print("library paths:")
+    for path in library_paths():
+        print(f"  {path}")
+    print("cuda flags:")
+    for flag in DEFAULT_CUDA_FLAGS:
+        print(f"  {flag}")
+
+
+def main() -> None:
+    args = parse_args()
+    build_dir = args.build_dir.resolve()
+
+    if args.clean and build_dir.exists():
+        shutil.rmtree(build_dir)
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.max_jobs is not None:
+        os.environ["MAX_JOBS"] = str(args.max_jobs)
+
+    if args.show_env:
+        show_env(build_dir)
+
+    if args.print_output:
+        print(f"output: {build_dir / 'p3d_ext.so'}")
+
+    sources = [str(ROOT / "dw_1d_ext.cu")]
+    sources += sorted(str(p) for p in (ROOT / "slices").glob("slice_*.cu"))
+
+    load(
+        name="p3d_ext",
+        sources=sources,
+        extra_cuda_cflags=DEFAULT_CUDA_FLAGS,
+        build_directory=str(build_dir),
+        verbose=True,
+        is_python_module=False,
+        keep_intermediates=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
