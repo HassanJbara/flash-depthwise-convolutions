@@ -1,9 +1,12 @@
 from pathlib import Path
 
+import torch
 from setuptools import setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 ROOT = Path(__file__).resolve().parent
+torch_version = torch.__version__.replace(".", "").split("+")[0]
+cuda_version = torch.version.cuda.replace(".", "")
 
 sources = ["csrc/dw_1d_ext.cu"] + sorted(
     str(p.relative_to(ROOT)) for p in (ROOT / "slices").glob("slice_*.cu")
@@ -12,6 +15,7 @@ sources = ["csrc/dw_1d_ext.cu"] + sorted(
 ext_modules = [
     CUDAExtension(
         name="flash_depthwise._C",
+        version=f"0.1.0+torch{torch_version}+cu{cuda_version}",
         sources=sources,
         extra_compile_args={
             "cxx": ["-O3"],

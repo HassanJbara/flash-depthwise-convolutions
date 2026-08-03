@@ -54,3 +54,6 @@ $(BUILD):
 
 clean:
 	rm -rf $(BUILD)
+
+clean-wheel:
+	rm -rf dist/ build/ *.egg-info flash_depthwise.egg-info

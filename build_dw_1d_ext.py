@@ -8,10 +8,9 @@ from pathlib import Path
 import torch
 from torch.utils.cpp_extension import include_paths, library_paths, load
 
-
 ROOT = Path(__file__).resolve().parent
-DEFAULT_BUILD_DIR = ROOT / ".torch_build" / "p3d_ext"
-DEFAULT_OUTPUT = DEFAULT_BUILD_DIR / "p3d_ext.so"
+DEFAULT_BUILD_DIR = ROOT / ".torch_build" / "flash_depthwise_ext"
+DEFAULT_OUTPUT = DEFAULT_BUILD_DIR / "flash_depthwise_ext.so"
 DEFAULT_CUDA_FLAGS = [
     "-O3",
     "--use_fast_math",
@@ -24,7 +23,7 @@ DEFAULT_CUDA_FLAGS = [
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build the p3d CUDA extension with PyTorch's extension loader."
+        description="Build the flash_depthwise CUDA extension with PyTorch's extension loader."
     )
     parser.add_argument(
         "--build-dir",
@@ -88,13 +87,13 @@ def main() -> None:
         show_env(build_dir)
 
     if args.print_output:
-        print(f"output: {build_dir / 'p3d_ext.so'}")
+        print(f"output: {build_dir / 'flash_depthwise_ext.so'}")
 
     sources = [str(ROOT / "dw_1d_ext.cu")]
     sources += sorted(str(p) for p in (ROOT / "slices").glob("slice_*.cu"))
 
     load(
-        name="p3d_ext",
+        name="flash_depthwise_ext",
         sources=sources,
         extra_cuda_cflags=DEFAULT_CUDA_FLAGS,
         build_directory=str(build_dir),

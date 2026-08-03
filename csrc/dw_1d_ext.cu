@@ -2,14 +2,14 @@
 #include <torch/csrc/stable/ops.h>
 #include <torch/csrc/stable/tensor.h>
 #include <torch/csrc/stable/c/shim.h>
-#include <torch/csrc/inductor/aoti_torch/c/shim.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <tuple>
 
-#include "kernels/dw_1d.cuh"
-#include "kernels/dw_1d_back.cuh"
-#include "kernels/fused_dw_1d.cuh"
+#include "../kernels/dw_1d.cuh"
+#include "../kernels/dw_1d_back.cuh"
+#include "../kernels/fused_dw_1d.cuh"
 
 torch::stable::Tensor dw_1d_cuda(
     const torch::stable::Tensor &x,
@@ -44,10 +44,7 @@ torch::stable::Tensor dw_1d_cuda(
     STD_TORCH_CHECK(K % 2 == 1 && K >= 3 && K <= 127, "K must be odd, >= 3, and <= 127");
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
 
-    void *stream_ptr = nullptr;
-    TORCH_ERROR_CODE_CHECK(
-        aoti_torch_get_current_cuda_stream(x.get_device_index(), &stream_ptr));
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     dispatch_smem_f32_mt(C, D, K, x_ptr, w_ptr, out_ptr, N, stream, dw_axis);
     return out;
@@ -90,10 +87,7 @@ torch::stable::Tensor dw_1d_fused_cuda(
     STD_TORCH_CHECK(w_w_contig.size(1) == C, "Expected w_w to have shape (K, C), but got (", w_w_contig.size(0), ", ", w_w_contig.size(1), ")");
     STD_TORCH_CHECK(w_h_contig.size(1) == C, "Expected w_h to have shape (K, C), but got (", w_h_contig.size(0), ", ", w_h_contig.size(1), ")");
 
-    void *stream_ptr = nullptr;
-    TORCH_ERROR_CODE_CHECK(
-        aoti_torch_get_current_cuda_stream(x.get_device_index(), &stream_ptr));
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     dispatch_fused_wh(C, D, K, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream);
     return out;
@@ -146,10 +140,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     STD_TORCH_CHECK(w_w_contig.size(1) == C, "Expected w_w to have shape (K, C), but got (", w_w_contig.size(0), ", ", w_w_contig.size(1), ")");
     STD_TORCH_CHECK(w_h_contig.size(0) == K && w_h_contig.size(1) == C, "Expected w_h to have shape (K, C) matching w_w");
 
-    void *stream_ptr = nullptr;
-    TORCH_ERROR_CODE_CHECK(
-        aoti_torch_get_current_cuda_stream(x.get_device_index(), &stream_ptr));
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     dispatch_fused_wh_back(C, D, K, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream);
     return std::make_tuple(dX, dW_w, dW_h);
@@ -196,10 +187,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda(
     STD_TORCH_CHECK(K % 2 == 1 && K >= 3 && K <= 127, "K must be odd, >= 3, and <= 127");
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
 
-    void *stream_ptr = nullptr;
-    TORCH_ERROR_CODE_CHECK(
-        aoti_torch_get_current_cuda_stream(x.get_device_index(), &stream_ptr));
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     dispatch_back_f32(C, D, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis);
     return std::make_tuple(dX, dW);
@@ -238,10 +226,7 @@ torch::stable::Tensor dw_1d_cuda_half_pipe(
     STD_TORCH_CHECK(K % 2 == 1 && K >= 3 && K <= 127, "K must be odd, >= 3, and <= 127");
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
 
-    void *stream_ptr = nullptr;
-    TORCH_ERROR_CODE_CHECK(
-        aoti_torch_get_current_cuda_stream(x.get_device_index(), &stream_ptr));
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     dispatch_smem_pipe_h2_mt(C, D, K, x_ptr, w_ptr, out_ptr, N, stream, dw_axis);
     return out;
@@ -284,10 +269,7 @@ torch::stable::Tensor dw_1d_fused_half_cuda(
     STD_TORCH_CHECK(w_w_contig.size(1) == C, "Expected w_w to have shape (K, C), but got (", w_w_contig.size(0), ", ", w_w_contig.size(1), ")");
     STD_TORCH_CHECK(w_h_contig.size(1) == C, "Expected w_h to have shape (K, C), but got (", w_h_contig.size(0), ", ", w_h_contig.size(1), ")");
 
-    void *stream_ptr = nullptr;
-    TORCH_ERROR_CODE_CHECK(
-        aoti_torch_get_current_cuda_stream(x.get_device_index(), &stream_ptr));
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     dispatch_fused_wh_h2(C, D, K, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream);
     return out;
@@ -340,10 +322,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     STD_TORCH_CHECK(w_w_contig.size(1) == C, "Expected w_w to have shape (K, C), but got (", w_w_contig.size(0), ", ", w_w_contig.size(1), ")");
     STD_TORCH_CHECK(w_h_contig.size(1) == C, "Expected w_h to have shape (K, C), but got (", w_h_contig.size(0), ", ", w_h_contig.size(1), ")");
 
-    void *stream_ptr = nullptr;
-    TORCH_ERROR_CODE_CHECK(
-        aoti_torch_get_current_cuda_stream(x.get_device_index(), &stream_ptr));
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     dispatch_fused_wh_back_h2(C, D, K, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream);
     return std::make_tuple(dX, dW_w, dW_h);
@@ -390,16 +369,13 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_half(
     STD_TORCH_CHECK(K % 2 == 1 && K >= 3 && K <= 127, "K must be odd, >= 3, and <= 127");
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
 
-    void *stream_ptr = nullptr;
-    TORCH_ERROR_CODE_CHECK(
-        aoti_torch_get_current_cuda_stream(x.get_device_index(), &stream_ptr));
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     dispatch_back_h2_mt(C, D, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis);
     return std::make_tuple(dX, dW);
 }
 
-STABLE_TORCH_LIBRARY(p3d, m)
+STABLE_TORCH_LIBRARY(flash_depthwise, m)
 {
     m.def("dw_1d(Tensor x, Tensor w, int axis) -> Tensor");
     m.def("dw_1d_half_pipe(Tensor x, Tensor w, int axis) -> Tensor");
@@ -411,7 +387,7 @@ STABLE_TORCH_LIBRARY(p3d, m)
     m.def("dw_1d_back_half(Tensor grad, Tensor x, Tensor w, int axis) -> (Tensor, Tensor)");
 }
 
-STABLE_TORCH_LIBRARY_IMPL(p3d, CUDA, m)
+STABLE_TORCH_LIBRARY_IMPL(flash_depthwise, CUDA, m)
 {
     m.impl("dw_1d", TORCH_BOX(&dw_1d_cuda));
     m.impl("dw_1d_half_pipe", TORCH_BOX(&dw_1d_cuda_half_pipe));
