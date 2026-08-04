@@ -175,7 +175,7 @@ __global__ void dw1d_dW_f32(const float *__restrict__ x, const float *__restrict
 template <int C, int DBF, int RX = RXV, int K = 3, int Khi = 127>
 static void dispatch_fused_back_f32(int k, const float *x, const float *w, const float *v,
                                     float *dW, float *dX, int N, int D, cudaStream_t stream = 0,
-                                    Dw1dAxis axis = Dw1dAxis::W)
+                                    Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (K <= Khi)
     {
@@ -184,8 +184,9 @@ static void dispatch_fused_back_f32(int k, const float *x, const float *w, const
             constexpr int CBF = dw1d_cbf(C);
             constexpr int DB = DBF * RX;
             constexpr int SW = DB + K - 1;
+            const int NLines = use_3d ? N * D * D : N * D;
             dim3 b(CBF, DBF);
-            dim3 g(N * D, (D + DB - 1) / DB, C / CBF);
+            dim3 g(NLines, (D + DB - 1) / DB, C / CBF);
             const size_t smem = (size_t)(2 * SW + K) * CBF * sizeof(float);
             if (axis == Dw1dAxis::W)
             {
@@ -201,13 +202,13 @@ static void dispatch_fused_back_f32(int k, const float *x, const float *w, const
             }
         }
         else
-            dispatch_fused_back_f32<C, DBF, RX, K + 2, Khi>(k, x, w, v, dW, dX, N, D, stream, axis);
+            dispatch_fused_back_f32<C, DBF, RX, K + 2, Khi>(k, x, w, v, dW, dX, N, D, stream, axis, use_3d);
     }
 }
 
 template <int C, int DBF, int RX = RXV, int K = 3, int Khi = 127>
 static void dispatch_dW_f32(int k, const float *x, const float *v, float *dW, int N, int D, cudaStream_t stream = 0,
-                            Dw1dAxis axis = Dw1dAxis::W)
+                            Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (K <= Khi)
     {
@@ -216,8 +217,9 @@ static void dispatch_dW_f32(int k, const float *x, const float *v, float *dW, in
             constexpr int CBF = dw1d_cbf(C);
             constexpr int DB = DBF * RX;
             constexpr int SW = DB + K - 1;
+            const int NLines = use_3d ? N * D * D : N * D;
             dim3 b(CBF, DBF);
-            dim3 g(N * D, (D + DB - 1) / DB, C / CBF);
+            dim3 g(NLines, (D + DB - 1) / DB, C / CBF);
             const size_t smem = (size_t)(SW + DB + K) * CBF * sizeof(float);
             if (axis == Dw1dAxis::W)
             {
@@ -233,7 +235,7 @@ static void dispatch_dW_f32(int k, const float *x, const float *v, float *dW, in
             }
         }
         else
-            dispatch_dW_f32<C, DBF, RX, K + 2, Khi>(k, x, v, dW, N, D, stream, axis);
+            dispatch_dW_f32<C, DBF, RX, K + 2, Khi>(k, x, v, dW, N, D, stream, axis, use_3d);
     }
 }
 
@@ -320,7 +322,7 @@ __global__ void dw1d_dW_f32_r(const float *__restrict__ x, const float *__restri
 
 template <int C, int DBF, int RX = RXV, int KC = 16, int K = 3, int Khi = 127>
 static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, int N, int D, cudaStream_t stream = 0,
-                              Dw1dAxis axis = Dw1dAxis::W)
+                              Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (K <= Khi)
     {
@@ -331,8 +333,9 @@ static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, 
             constexpr int SW = DB + K - 1;
             constexpr int KCcap = (KC < K ? KC : K);                // never exceed K or the requested cap
             constexpr int KCc = (K > 121 && KCcap > 8) ? 8 : KCcap; // large K: KC=8 keeps 2 blocks/SM
+            const int NLines = use_3d ? N * D * D : N * D;
             dim3 b(CBF, DBF);
-            dim3 g(N * D, (D + DB - 1) / DB, C / CBF);
+            dim3 g(NLines, (D + DB - 1) / DB, C / CBF);
             const size_t smem = (size_t)(SW + DB + KCc) * CBF * sizeof(float);
             if (axis == Dw1dAxis::W)
             {
@@ -348,7 +351,7 @@ static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, 
             }
         }
         else
-            dispatch_dW_f32_r<C, DBF, RX, KC, K + 2, Khi>(k, x, v, dW, N, D, stream, axis);
+            dispatch_dW_f32_r<C, DBF, RX, KC, K + 2, Khi>(k, x, v, dW, N, D, stream, axis, use_3d);
     }
 }
 
@@ -365,61 +368,61 @@ static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, 
 template <int C, int Klo, int Khi, int RX = RXV, int DBF = 1, int DBFhi = TX>
 static void dispatch_fused_back_f32_c(int dbf, int k, const float *x, const float *w, const float *v,
                                       float *dW, float *dX, int N, int D, cudaStream_t stream = 0,
-                                      Dw1dAxis axis = Dw1dAxis::W)
+                                      Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_fused_back_f32<C, DBF, RX, Klo, Khi>(k, x, w, v, dW, dX, N, D, stream, axis);
+            dispatch_fused_back_f32<C, DBF, RX, Klo, Khi>(k, x, w, v, dW, dX, N, D, stream, axis, use_3d);
         else
-            dispatch_fused_back_f32_c<C, Klo, Khi, RX, DBF + 1, DBFhi>(dbf, k, x, w, v, dW, dX, N, D, stream, axis);
+            dispatch_fused_back_f32_c<C, Klo, Khi, RX, DBF + 1, DBFhi>(dbf, k, x, w, v, dW, dX, N, D, stream, axis, use_3d);
     }
 }
 
 template <int Klo = 3, int Khi = 127, int RX = RXV, int C = 32, int Chi = 128>
 static void dispatch_fused_back_f32_rt(int c, int d, int k, const float *x, const float *w, const float *v,
                                        float *dW, float *dX, int N, cudaStream_t stream = 0,
-                                       Dw1dAxis axis = Dw1dAxis::W)
+                                       Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (C <= Chi)
     {
         if (c == C)
         {
             const int dbf = dw1d_dbf(d, RX);
-            dispatch_fused_back_f32_c<C, Klo, Khi, RX>(dbf, k, x, w, v, dW, dX, N, d, stream, axis);
+            dispatch_fused_back_f32_c<C, Klo, Khi, RX>(dbf, k, x, w, v, dW, dX, N, d, stream, axis, use_3d);
         }
         else
-            dispatch_fused_back_f32_rt<Klo, Khi, RX, C + 32, Chi>(c, d, k, x, w, v, dW, dX, N, stream, axis);
+            dispatch_fused_back_f32_rt<Klo, Khi, RX, C + 32, Chi>(c, d, k, x, w, v, dW, dX, N, stream, axis, use_3d);
     }
 }
 
 // -- register-tiled split-K dW (the tuned dW half; adaptive KC baked into the K-walk) --
 template <int C, int Klo, int Khi, int RX = RXV, int KC = 16, int DBF = 1, int DBFhi = TX>
 static void dispatch_dW_f32_r_c(int dbf, int k, const float *x, const float *v, float *dW, int N, int D, cudaStream_t stream = 0,
-                                Dw1dAxis axis = Dw1dAxis::W)
+                                Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_dW_f32_r<C, DBF, RX, KC, Klo, Khi>(k, x, v, dW, N, D, stream, axis);
+            dispatch_dW_f32_r<C, DBF, RX, KC, Klo, Khi>(k, x, v, dW, N, D, stream, axis, use_3d);
         else
-            dispatch_dW_f32_r_c<C, Klo, Khi, RX, KC, DBF + 1, DBFhi>(dbf, k, x, v, dW, N, D, stream, axis);
+            dispatch_dW_f32_r_c<C, Klo, Khi, RX, KC, DBF + 1, DBFhi>(dbf, k, x, v, dW, N, D, stream, axis, use_3d);
     }
 }
 
 template <int Klo = 3, int Khi = 127, int RX = RXV, int KC = 16, int C = 32, int Chi = 128>
 static void dispatch_dW_f32_r_rt(int c, int d, int k, const float *x, const float *v, float *dW, int N, cudaStream_t stream = 0,
-                                 Dw1dAxis axis = Dw1dAxis::W)
+                                 Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (C <= Chi)
     {
         if (c == C)
         {
             const int dbf = dw1d_dbf(d, RX);
-            dispatch_dW_f32_r_c<C, Klo, Khi, RX, KC>(dbf, k, x, v, dW, N, d, stream, axis);
+            dispatch_dW_f32_r_c<C, Klo, Khi, RX, KC>(dbf, k, x, v, dW, N, d, stream, axis, use_3d);
         }
         else
-            dispatch_dW_f32_r_rt<Klo, Khi, RX, KC, C + 32, Chi>(c, d, k, x, v, dW, N, stream, axis);
+            dispatch_dW_f32_r_rt<Klo, Khi, RX, KC, C + 32, Chi>(c, d, k, x, v, dW, N, stream, axis, use_3d);
     }
 }
 
@@ -428,41 +431,41 @@ static void dispatch_dW_f32_r_rt(int c, int d, int k, const float *x, const floa
 // single-threaded, so each slice_back_*.cu instantiates one K bucket in its own TU (ninja
 // builds them across cores). The routers pick the TU whose range contains the runtime k;
 // buckets match the forward slices (3-63, 65-91, 93-113, 115-127, balanced by ~sum(K)).
-void dw1d_fused_back_f32_slice0(int c, int d, int k, const float *x, const float *w, const float *v, float *dW, float *dX, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_fused_back_f32_slice1(int c, int d, int k, const float *x, const float *w, const float *v, float *dW, float *dX, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_fused_back_f32_slice2(int c, int d, int k, const float *x, const float *w, const float *v, float *dW, float *dX, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_fused_back_f32_slice3(int c, int d, int k, const float *x, const float *w, const float *v, float *dW, float *dX, int N, cudaStream_t stream, Dw1dAxis axis);
+void dw1d_fused_back_f32_slice0(int c, int d, int k, const float *x, const float *w, const float *v, float *dW, float *dX, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_fused_back_f32_slice1(int c, int d, int k, const float *x, const float *w, const float *v, float *dW, float *dX, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_fused_back_f32_slice2(int c, int d, int k, const float *x, const float *w, const float *v, float *dW, float *dX, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_fused_back_f32_slice3(int c, int d, int k, const float *x, const float *w, const float *v, float *dW, float *dX, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
 
-void dw1d_dW_f32_r_slice0(int c, int d, int k, const float *x, const float *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_dW_f32_r_slice1(int c, int d, int k, const float *x, const float *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_dW_f32_r_slice2(int c, int d, int k, const float *x, const float *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_dW_f32_r_slice3(int c, int d, int k, const float *x, const float *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis);
+void dw1d_dW_f32_r_slice0(int c, int d, int k, const float *x, const float *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_dW_f32_r_slice1(int c, int d, int k, const float *x, const float *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_dW_f32_r_slice2(int c, int d, int k, const float *x, const float *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_dW_f32_r_slice3(int c, int d, int k, const float *x, const float *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
 
 static inline void dispatch_fused_back_f32_mt(int c, int d, int k, const float *x, const float *w, const float *v,
                                               float *dW, float *dX, int N, cudaStream_t stream = 0,
-                                              Dw1dAxis axis = Dw1dAxis::W)
+                                              Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if (k <= 63)
-        dw1d_fused_back_f32_slice0(c, d, k, x, w, v, dW, dX, N, stream, axis);
+        dw1d_fused_back_f32_slice0(c, d, k, x, w, v, dW, dX, N, stream, axis, use_3d);
     else if (k <= 91)
-        dw1d_fused_back_f32_slice1(c, d, k, x, w, v, dW, dX, N, stream, axis);
+        dw1d_fused_back_f32_slice1(c, d, k, x, w, v, dW, dX, N, stream, axis, use_3d);
     else if (k <= 113)
-        dw1d_fused_back_f32_slice2(c, d, k, x, w, v, dW, dX, N, stream, axis);
+        dw1d_fused_back_f32_slice2(c, d, k, x, w, v, dW, dX, N, stream, axis, use_3d);
     else
-        dw1d_fused_back_f32_slice3(c, d, k, x, w, v, dW, dX, N, stream, axis);
+        dw1d_fused_back_f32_slice3(c, d, k, x, w, v, dW, dX, N, stream, axis, use_3d);
 }
 
 static inline void dispatch_dW_f32_r_mt(int c, int d, int k, const float *x, const float *v, float *dW, int N, cudaStream_t stream = 0,
-                                        Dw1dAxis axis = Dw1dAxis::W)
+                                        Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if (k <= 63)
-        dw1d_dW_f32_r_slice0(c, d, k, x, v, dW, N, stream, axis);
+        dw1d_dW_f32_r_slice0(c, d, k, x, v, dW, N, stream, axis, use_3d);
     else if (k <= 91)
-        dw1d_dW_f32_r_slice1(c, d, k, x, v, dW, N, stream, axis);
+        dw1d_dW_f32_r_slice1(c, d, k, x, v, dW, N, stream, axis, use_3d);
     else if (k <= 113)
-        dw1d_dW_f32_r_slice2(c, d, k, x, v, dW, N, stream, axis);
+        dw1d_dW_f32_r_slice2(c, d, k, x, v, dW, N, stream, axis, use_3d);
     else
-        dw1d_dW_f32_r_slice3(c, d, k, x, v, dW, N, stream, axis);
+        dw1d_dW_f32_r_slice3(c, d, k, x, v, dW, N, stream, axis, use_3d);
 }
 
 // ---- combined backward: pick the envelope winner by K (see dw_1d_back.md) ----------
@@ -490,7 +493,7 @@ static __global__ void dw1d_reverse_w_f32(const float *__restrict__ w, float *__
 // slab-blocked fused separable backward) zero it once themselves and pass zero=false.
 static inline void dispatch_back_f32(int c, int d, int k, const float *x, const float *w,
                                      float *dX, float *dW, const float *v, int N, cudaStream_t stream = 0,
-                                     Dw1dAxis axis = Dw1dAxis::W, bool zero = true)
+                                     Dw1dAxis axis = Dw1dAxis::W, bool zero = true, bool use_3d = false)
 {
     // Both dW paths (fused and register-tiled split-K) atomicAdd their per-block partials into dW, so dW must start at zero.
     if (zero)
@@ -498,7 +501,7 @@ static inline void dispatch_back_f32(int c, int d, int k, const float *x, const 
 
     if (k <= DW1D_BACK_FUSED_KHI)
     {
-        dispatch_fused_back_f32_mt(c, d, k, x, w, v, dW, dX, N, stream, axis);
+        dispatch_fused_back_f32_mt(c, d, k, x, w, v, dW, dX, N, stream, axis, use_3d);
     }
     else
     {
@@ -507,8 +510,8 @@ static inline void dispatch_back_f32(int c, int d, int k, const float *x, const 
         cudaMallocAsync(&wrev, (size_t)k * c * sizeof(float), stream);
         const int nthr = 256, nblk = (k * c + nthr - 1) / nthr;
         dw1d_reverse_w_f32<<<nblk, nthr, 0, stream>>>(w, wrev, k, c);
-        dispatch_smem_f32_mt(c, d, k, v, wrev, dX, N, stream, axis); // dX = forward conv of v with reversed w
-        dispatch_dW_f32_r_mt(c, d, k, x, v, dW, N, stream, axis);
+        dispatch_smem_f32_mt(c, d, k, v, wrev, dX, N, stream, axis, use_3d); // dX = forward conv of v with reversed w
+        dispatch_dW_f32_r_mt(c, d, k, x, v, dW, N, stream, axis, use_3d);
         cudaFreeAsync(wrev, stream);
     }
 }
@@ -801,7 +804,7 @@ __launch_bounds__(CB *DBT, 2) // guarantee >=2 blocks/SM (cap regs to 65536/(512
 template <int C, int DBF, int RX = RXV, int K = 3, int Khi = 127>
 static void dispatch_fused_back_h2(int k, const half *x, const half *w, const half *v,
                                    float *dW, half *dX, int N, int D, cudaStream_t stream = 0,
-                                   Dw1dAxis axis = Dw1dAxis::W)
+                                   Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (K <= Khi)
     {
@@ -810,8 +813,9 @@ static void dispatch_fused_back_h2(int k, const half *x, const half *w, const ha
             constexpr int CBH = dw1d_cbh(C);
             constexpr int DB = DBF * RX;
             constexpr int SW = DB + K - 1;
+            const int NLines = use_3d ? N * D * D : N * D;
             dim3 b(CBH, DBF);
-            dim3 g(N * D, (D + DB - 1) / DB, (C / 2) / CBH);
+            dim3 g(NLines, (D + DB - 1) / DB, (C / 2) / CBH);
             const size_t smem = (size_t)(2 * SW * CBH) * sizeof(half2) + (size_t)(K * CBH) * sizeof(float2);
             if (axis == Dw1dAxis::W)
             {
@@ -827,13 +831,13 @@ static void dispatch_fused_back_h2(int k, const half *x, const half *w, const ha
             }
         }
         else
-            dispatch_fused_back_h2<C, DBF, RX, K + 2, Khi>(k, x, w, v, dW, dX, N, D, stream, axis);
+            dispatch_fused_back_h2<C, DBF, RX, K + 2, Khi>(k, x, w, v, dW, dX, N, D, stream, axis, use_3d);
     }
 }
 
 template <int C, int DBF, int RX = RXV, int K = 3, int Khi = 127>
 static void dispatch_dW_h2(int k, const half *x, const half *v, float *dW, int N, int D, cudaStream_t stream = 0,
-                           Dw1dAxis axis = Dw1dAxis::W)
+                           Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (K <= Khi)
     {
@@ -842,8 +846,9 @@ static void dispatch_dW_h2(int k, const half *x, const half *v, float *dW, int N
             constexpr int CBH = dw1d_cbh(C);
             constexpr int DB = DBF * RX;
             constexpr int SW = DB + K - 1;
+            const int NLines = use_3d ? N * D * D : N * D;
             dim3 b(CBH, DBF);
-            dim3 g(N * D, (D + DB - 1) / DB, (C / 2) / CBH);
+            dim3 g(NLines, (D + DB - 1) / DB, (C / 2) / CBH);
             const size_t smem = (size_t)((SW + DB) * CBH) * sizeof(half2) + (size_t)(K * CBH) * sizeof(float2);
             if (axis == Dw1dAxis::W)
             {
@@ -859,13 +864,13 @@ static void dispatch_dW_h2(int k, const half *x, const half *v, float *dW, int N
             }
         }
         else
-            dispatch_dW_h2<C, DBF, RX, K + 2, Khi>(k, x, v, dW, N, D, stream, axis);
+            dispatch_dW_h2<C, DBF, RX, K + 2, Khi>(k, x, v, dW, N, D, stream, axis, use_3d);
     }
 }
 
 template <int C, int DBF, int RX = RXV, int KC = 16, int K = 3, int Khi = 127>
 static void dispatch_dW_h2_r(int k, const half *x, const half *v, float *dW, int N, int D, cudaStream_t stream = 0,
-                             Dw1dAxis axis = Dw1dAxis::W)
+                             Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (K <= Khi)
     {
@@ -888,8 +893,9 @@ static void dispatch_dW_h2_r(int k, const half *x, const half *v, float *dW, int
             constexpr int KClim = KCsmem < KCreg ? KCsmem : KCreg;
             constexpr int KCcap = (KC < K ? KC : K); // never exceed the requested cap or K
             constexpr int KCc = KClim < 1 ? 1 : (KClim < KCcap ? KClim : KCcap);
+            const int NLines = use_3d ? N * D * D : N * D;
             dim3 b(CBH, DBF);
-            dim3 g(N * D, (D + DB - 1) / DB, (C / 2) / CBH);
+            dim3 g(NLines, (D + DB - 1) / DB, (C / 2) / CBH);
             const size_t smem = (size_t)((SW + DB) * CBH) * sizeof(half2) + (size_t)(KCc * CBH) * sizeof(float2);
             if (axis == Dw1dAxis::W)
             {
@@ -905,7 +911,7 @@ static void dispatch_dW_h2_r(int k, const half *x, const half *v, float *dW, int
             }
         }
         else
-            dispatch_dW_h2_r<C, DBF, RX, KC, K + 2, Khi>(k, x, v, dW, N, D, stream, axis);
+            dispatch_dW_h2_r<C, DBF, RX, KC, K + 2, Khi>(k, x, v, dW, N, D, stream, axis, use_3d);
     }
 }
 
@@ -918,61 +924,61 @@ static void dispatch_dW_h2_r(int k, const half *x, const half *v, float *dW, int
 template <int C, int Klo, int Khi, int RX = RXV, int DBF = 1, int DBFhi = TX>
 static void dispatch_fused_back_h2_c(int dbf, int k, const half *x, const half *w, const half *v,
                                      float *dW, half *dX, int N, int D, cudaStream_t stream = 0,
-                                     Dw1dAxis axis = Dw1dAxis::W)
+                                     Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_fused_back_h2<C, DBF, RX, Klo, Khi>(k, x, w, v, dW, dX, N, D, stream, axis);
+            dispatch_fused_back_h2<C, DBF, RX, Klo, Khi>(k, x, w, v, dW, dX, N, D, stream, axis, use_3d);
         else
-            dispatch_fused_back_h2_c<C, Klo, Khi, RX, DBF + 1, DBFhi>(dbf, k, x, w, v, dW, dX, N, D, stream, axis);
+            dispatch_fused_back_h2_c<C, Klo, Khi, RX, DBF + 1, DBFhi>(dbf, k, x, w, v, dW, dX, N, D, stream, axis, use_3d);
     }
 }
 
 template <int Klo = 3, int Khi = 127, int RX = RXV, int C = 32, int Chi = 128>
 static void dispatch_fused_back_h2_rt(int c, int d, int k, const half *x, const half *w, const half *v,
                                       float *dW, half *dX, int N, cudaStream_t stream = 0,
-                                      Dw1dAxis axis = Dw1dAxis::W)
+                                      Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (C <= Chi)
     {
         if (c == C)
         {
             const int dbf = dw1d_dbf(d, RX);
-            dispatch_fused_back_h2_c<C, Klo, Khi, RX>(dbf, k, x, w, v, dW, dX, N, d, stream, axis);
+            dispatch_fused_back_h2_c<C, Klo, Khi, RX>(dbf, k, x, w, v, dW, dX, N, d, stream, axis, use_3d);
         }
         else
-            dispatch_fused_back_h2_rt<Klo, Khi, RX, C + 32, Chi>(c, d, k, x, w, v, dW, dX, N, stream, axis);
+            dispatch_fused_back_h2_rt<Klo, Khi, RX, C + 32, Chi>(c, d, k, x, w, v, dW, dX, N, stream, axis, use_3d);
     }
 }
 
 // -- register-tiled split-K dW (adaptive KC baked into the K-walk) --
 template <int C, int Klo, int Khi, int RX = RXV, int KC = 16, int DBF = 1, int DBFhi = TX>
 static void dispatch_dW_h2_r_c(int dbf, int k, const half *x, const half *v, float *dW, int N, int D, cudaStream_t stream = 0,
-                               Dw1dAxis axis = Dw1dAxis::W)
+                               Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_dW_h2_r<C, DBF, RX, KC, Klo, Khi>(k, x, v, dW, N, D, stream, axis);
+            dispatch_dW_h2_r<C, DBF, RX, KC, Klo, Khi>(k, x, v, dW, N, D, stream, axis, use_3d);
         else
-            dispatch_dW_h2_r_c<C, Klo, Khi, RX, KC, DBF + 1, DBFhi>(dbf, k, x, v, dW, N, D, stream, axis);
+            dispatch_dW_h2_r_c<C, Klo, Khi, RX, KC, DBF + 1, DBFhi>(dbf, k, x, v, dW, N, D, stream, axis, use_3d);
     }
 }
 
 template <int Klo = 3, int Khi = 127, int RX = RXV, int KC = 16, int C = 32, int Chi = 128>
 static void dispatch_dW_h2_r_rt(int c, int d, int k, const half *x, const half *v, float *dW, int N, cudaStream_t stream = 0,
-                                Dw1dAxis axis = Dw1dAxis::W)
+                                Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (C <= Chi)
     {
         if (c == C)
         {
             const int dbf = dw1d_dbf(d, RX);
-            dispatch_dW_h2_r_c<C, Klo, Khi, RX, KC>(dbf, k, x, v, dW, N, d, stream, axis);
+            dispatch_dW_h2_r_c<C, Klo, Khi, RX, KC>(dbf, k, x, v, dW, N, d, stream, axis, use_3d);
         }
         else
-            dispatch_dW_h2_r_rt<Klo, Khi, RX, KC, C + 32, Chi>(c, d, k, x, v, dW, N, stream, axis);
+            dispatch_dW_h2_r_rt<Klo, Khi, RX, KC, C + 32, Chi>(c, d, k, x, v, dW, N, stream, axis, use_3d);
     }
 }
 
@@ -1005,7 +1011,7 @@ static __global__ void dw1d_cast_f32_to_h(const float *__restrict__ src, half *_
 template <int C, int D, int RX = RXV, int KC = 16>
 static inline void dispatch_back_h2(int k, const half *x, const half *w,
                                     half *dX, half *dW, const half *v, int N, cudaStream_t stream = 0,
-                                    Dw1dAxis axis = Dw1dAxis::W)
+                                    Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     float *dWf = nullptr; // fp32 scratch for the split-K reduction (see note at top of section)
     cudaMallocAsync(&dWf, (size_t)k * C * sizeof(float), stream);
@@ -1014,7 +1020,7 @@ static inline void dispatch_back_h2(int k, const half *x, const half *w,
     constexpr int DBF = dw1d_dbf(D, RX);
     if (k <= DW1D_BACK_H2_FUSED_KHI)
     {
-        dispatch_fused_back_h2<C, DBF, RX>(k, x, w, v, dWf, dX, N, D, stream, axis);
+        dispatch_fused_back_h2<C, DBF, RX>(k, x, w, v, dWf, dX, N, D, stream, axis, use_3d);
     }
     else
     {
@@ -1023,8 +1029,8 @@ static inline void dispatch_back_h2(int k, const half *x, const half *w,
         cudaMallocAsync(&wrev, (size_t)k * C * sizeof(half), stream);
         const int nthr = 256, nblk = (k * C + nthr - 1) / nthr;
         dw1d_reverse_w_h2<<<nblk, nthr, 0, stream>>>(w, wrev, k, C);
-        dispatch_smem_pipe_h2_cd<C, D, RX>(k, v, wrev, dX, N, stream, axis); // dX = forward conv of v w/ reversed w
-        dispatch_dW_h2_r<C, DBF, RX, KC>(k, x, v, dWf, N, D, stream, axis);
+        dispatch_smem_pipe_h2_cd<C, D, RX>(k, v, wrev, dX, N, stream, axis, use_3d); // dX = forward conv of v w/ reversed w
+        dispatch_dW_h2_r<C, DBF, RX, KC>(k, x, v, dWf, N, D, stream, axis, use_3d);
         cudaFreeAsync(wrev, stream);
     }
 
@@ -1039,41 +1045,41 @@ static inline void dispatch_back_h2(int k, const half *x, const half *w,
 // single-threaded, so each slice_back_{h2,dW_h2}_*.cu instantiates one K bucket in its own
 // TU (ninja builds them across cores). The routers pick the TU whose range contains the
 // runtime k; buckets match the f32 backward slices (3-63, 65-91, 93-113, 115-127).
-void dw1d_fused_back_h2_slice0(int c, int d, int k, const half *x, const half *w, const half *v, float *dW, half *dX, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_fused_back_h2_slice1(int c, int d, int k, const half *x, const half *w, const half *v, float *dW, half *dX, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_fused_back_h2_slice2(int c, int d, int k, const half *x, const half *w, const half *v, float *dW, half *dX, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_fused_back_h2_slice3(int c, int d, int k, const half *x, const half *w, const half *v, float *dW, half *dX, int N, cudaStream_t stream, Dw1dAxis axis);
+void dw1d_fused_back_h2_slice0(int c, int d, int k, const half *x, const half *w, const half *v, float *dW, half *dX, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_fused_back_h2_slice1(int c, int d, int k, const half *x, const half *w, const half *v, float *dW, half *dX, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_fused_back_h2_slice2(int c, int d, int k, const half *x, const half *w, const half *v, float *dW, half *dX, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_fused_back_h2_slice3(int c, int d, int k, const half *x, const half *w, const half *v, float *dW, half *dX, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
 
-void dw1d_dW_h2_r_slice0(int c, int d, int k, const half *x, const half *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_dW_h2_r_slice1(int c, int d, int k, const half *x, const half *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_dW_h2_r_slice2(int c, int d, int k, const half *x, const half *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_dW_h2_r_slice3(int c, int d, int k, const half *x, const half *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis);
+void dw1d_dW_h2_r_slice0(int c, int d, int k, const half *x, const half *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_dW_h2_r_slice1(int c, int d, int k, const half *x, const half *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_dW_h2_r_slice2(int c, int d, int k, const half *x, const half *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_dW_h2_r_slice3(int c, int d, int k, const half *x, const half *v, float *dW, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
 
 static inline void dispatch_fused_back_h2_mt(int c, int d, int k, const half *x, const half *w, const half *v,
                                              float *dW, half *dX, int N, cudaStream_t stream = 0,
-                                             Dw1dAxis axis = Dw1dAxis::W)
+                                             Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if (k <= 63)
-        dw1d_fused_back_h2_slice0(c, d, k, x, w, v, dW, dX, N, stream, axis);
+        dw1d_fused_back_h2_slice0(c, d, k, x, w, v, dW, dX, N, stream, axis, use_3d);
     else if (k <= 91)
-        dw1d_fused_back_h2_slice1(c, d, k, x, w, v, dW, dX, N, stream, axis);
+        dw1d_fused_back_h2_slice1(c, d, k, x, w, v, dW, dX, N, stream, axis, use_3d);
     else if (k <= 113)
-        dw1d_fused_back_h2_slice2(c, d, k, x, w, v, dW, dX, N, stream, axis);
+        dw1d_fused_back_h2_slice2(c, d, k, x, w, v, dW, dX, N, stream, axis, use_3d);
     else
-        dw1d_fused_back_h2_slice3(c, d, k, x, w, v, dW, dX, N, stream, axis);
+        dw1d_fused_back_h2_slice3(c, d, k, x, w, v, dW, dX, N, stream, axis, use_3d);
 }
 
 static inline void dispatch_dW_h2_r_mt(int c, int d, int k, const half *x, const half *v, float *dW, int N, cudaStream_t stream = 0,
-                                       Dw1dAxis axis = Dw1dAxis::W)
+                                       Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if (k <= 63)
-        dw1d_dW_h2_r_slice0(c, d, k, x, v, dW, N, stream, axis);
+        dw1d_dW_h2_r_slice0(c, d, k, x, v, dW, N, stream, axis, use_3d);
     else if (k <= 91)
-        dw1d_dW_h2_r_slice1(c, d, k, x, v, dW, N, stream, axis);
+        dw1d_dW_h2_r_slice1(c, d, k, x, v, dW, N, stream, axis, use_3d);
     else if (k <= 113)
-        dw1d_dW_h2_r_slice2(c, d, k, x, v, dW, N, stream, axis);
+        dw1d_dW_h2_r_slice2(c, d, k, x, v, dW, N, stream, axis, use_3d);
     else
-        dw1d_dW_h2_r_slice3(c, d, k, x, v, dW, N, stream, axis);
+        dw1d_dW_h2_r_slice3(c, d, k, x, v, dW, N, stream, axis, use_3d);
 }
 
 // Core runtime-shape h2 backward: writes the fp16 dX and ACCUMULATES the split-K dW partials into
@@ -1083,11 +1089,11 @@ static inline void dispatch_dW_h2_r_mt(int c, int d, int k, const half *x, const
 // W->H backward (which owns per-tap-set fp32 accumulators across slabs and casts once at the end).
 static inline void dispatch_back_h2_accum(int c, int d, int k, const half *x, const half *w,
                                           half *dX, float *dWf, const half *v, int N, cudaStream_t stream = 0,
-                                          Dw1dAxis axis = Dw1dAxis::W)
+                                          Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if (k <= DW1D_BACK_H2_FUSED_KHI)
     {
-        dispatch_fused_back_h2_mt(c, d, k, x, w, v, dWf, dX, N, stream, axis);
+        dispatch_fused_back_h2_mt(c, d, k, x, w, v, dWf, dX, N, stream, axis, use_3d);
     }
     else
     {
@@ -1096,8 +1102,8 @@ static inline void dispatch_back_h2_accum(int c, int d, int k, const half *x, co
         cudaMallocAsync(&wrev, (size_t)k * c * sizeof(half), stream);
         const int nthr = 256, nblk = (k * c + nthr - 1) / nthr;
         dw1d_reverse_w_h2<<<nblk, nthr, 0, stream>>>(w, wrev, k, c);
-        dispatch_smem_pipe_h2_mt(c, d, k, v, wrev, dX, N, stream, axis); // dX = forward conv of v w/ reversed w
-        dispatch_dW_h2_r_mt(c, d, k, x, v, dWf, N, stream, axis);
+        dispatch_smem_pipe_h2_mt(c, d, k, v, wrev, dX, N, stream, axis, use_3d); // dX = forward conv of v w/ reversed w
+        dispatch_dW_h2_r_mt(c, d, k, x, v, dWf, N, stream, axis, use_3d);
         cudaFreeAsync(wrev, stream);
     }
 }
@@ -1108,13 +1114,13 @@ static inline void dispatch_back_h2_accum(int c, int d, int k, const half *x, co
 // into an fp32 scratch that is down-converted to fp16 at the end. Envelope by K, as f32.
 static inline void dispatch_back_h2_mt(int c, int d, int k, const half *x, const half *w,
                                        half *dX, half *dW, const half *v, int N, cudaStream_t stream = 0,
-                                       Dw1dAxis axis = Dw1dAxis::W)
+                                       Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     float *dWf = nullptr; // fp32 scratch for the split-K reduction
     cudaMallocAsync(&dWf, (size_t)k * c * sizeof(float), stream);
     cudaMemsetAsync(dWf, 0, (size_t)k * c * sizeof(float), stream);
 
-    dispatch_back_h2_accum(c, d, k, x, w, dX, dWf, v, N, stream, axis);
+    dispatch_back_h2_accum(c, d, k, x, w, dX, dWf, v, N, stream, axis, use_3d);
 
     const long long n = (long long)k * c;
     const int nthr2 = 256, nblk2 = (int)((n + nthr2 - 1) / nthr2);

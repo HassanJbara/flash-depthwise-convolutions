@@ -89,7 +89,7 @@ def main() -> None:
     if args.print_output:
         print(f"output: {build_dir / 'flash_depthwise_ext.so'}")
 
-    sources = [str(ROOT / "dw_1d_ext.cu")]
+    sources = [str(ROOT / "csrc" / "dw_1d_ext.cu")]
     sources += sorted(str(p) for p in (ROOT / "slices").glob("slice_*.cu"))
 
     load(

@@ -312,7 +312,7 @@ static void dispatch_smem_f32_cd(int k, const float *x, const float *w, float *o
 // dispatch_smem_f32_cd above is kept for the fused/backward callers that need <C,D> specialization.)
 template <int C, int DBF, int RX = RXV, int K = 3, int Khi = 127>
 static void dispatch_smem_f32_dbf(int k, const float *x, const float *w, float *o, int N, int D,
-                                  cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
+                                  cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (K <= Khi)
     {
@@ -320,7 +320,8 @@ static void dispatch_smem_f32_dbf(int k, const float *x, const float *w, float *
         {
             constexpr int CBF = dw1d_cbf(C);
             constexpr int DB = DBF * RX; // positions per block along the working axis
-            dim3 g(N * D, (D + DB - 1) / DB, C / CBF);
+            const int NLines = use_3d ? N * D * D : N * D;
+            dim3 g(NLines, (D + DB - 1) / DB, C / CBF);
             dim3 b(CBF, DBF);
 
             if (axis == Dw1dAxis::W)
@@ -329,43 +330,43 @@ static void dispatch_smem_f32_dbf(int k, const float *x, const float *w, float *
                 dw1d_f32<K, RX, CBF, DBF, true><<<g, b, 0, stream>>>(x, w, o, C, D);
         }
         else
-            dispatch_smem_f32_dbf<C, DBF, RX, K + 2, Khi>(k, x, w, o, N, D, stream, axis);
+            dispatch_smem_f32_dbf<C, DBF, RX, K + 2, Khi>(k, x, w, o, N, D, stream, axis, use_3d);
     }
 }
 
 // Walk DBF in [1, TX]; the runtime dbf = dw1d_dbf(d, RX) selects the specialization.
 template <int C, int Klo, int Khi, int RX = RXV, int DBF = 1, int DBFhi = TX>
 static void dispatch_smem_f32_c(int dbf, int k, const float *x, const float *w, float *o, int N, int D,
-                                cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
+                                cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_smem_f32_dbf<C, DBF, RX, Klo, Khi>(k, x, w, o, N, D, stream, axis);
+            dispatch_smem_f32_dbf<C, DBF, RX, Klo, Khi>(k, x, w, o, N, D, stream, axis, use_3d);
         else
-            dispatch_smem_f32_c<C, Klo, Khi, RX, DBF + 1, DBFhi>(dbf, k, x, w, o, N, D, stream, axis);
+            dispatch_smem_f32_c<C, Klo, Khi, RX, DBF + 1, DBFhi>(dbf, k, x, w, o, N, D, stream, axis, use_3d);
     }
 }
 
 template <int Klo = 3, int Khi = 127, int RX = RXV, int C = 32, int Chi = 128>
 static void dispatch_smem_f32(int c, int d, int k, const float *x, const float *w, float *o, int N,
-                              cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
+                              cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (C <= Chi)
     {
         if (c == C)
         {
             const int dbf = dw1d_dbf(d, RX);
-            dispatch_smem_f32_c<C, Klo, Khi, RX>(dbf, k, x, w, o, N, d, stream, axis);
+            dispatch_smem_f32_c<C, Klo, Khi, RX>(dbf, k, x, w, o, N, d, stream, axis, use_3d);
         }
         else
-            dispatch_smem_f32<Klo, Khi, RX, C + 32, Chi>(c, d, k, x, w, o, N, stream, axis);
+            dispatch_smem_f32<Klo, Khi, RX, C + 32, Chi>(c, d, k, x, w, o, N, stream, axis, use_3d);
     }
 }
 
 template <int C, int D, int RX = RXV, int G = GVAL, int K = 3, int Khi = 127>
 static void dispatch_smem_pipe_h2_cd(int k, const half *x, const half *w, half *o, int N,
-                                     cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
+                                     cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (K <= Khi)
     {
@@ -374,7 +375,7 @@ static void dispatch_smem_pipe_h2_cd(int k, const half *x, const half *w, half *
             constexpr int CBH = dw1d_cbh(C);
             constexpr int DBF = dw1d_dbf(D, RX);
             constexpr int DB = DBF * RX; // columns per block along W dimension
-            const int NLines = N * D;
+            const int NLines = use_3d ? N * D * D : N * D;
             dim3 b(CBH, DBF);
             dim3 g((NLines + G - 1) / G, (D + DB - 1) / DB, (C / 2) / CBH); // pipelined: G rows per block
             const size_t smem_ph = (size_t)2 * (DB + K - 1) * CT * sizeof(half2);
@@ -394,14 +395,14 @@ static void dispatch_smem_pipe_h2_cd(int k, const half *x, const half *w, half *
         }
         else
         {
-            dispatch_smem_pipe_h2_cd<C, D, RX, G, K + 2, Khi>(k, x, w, o, N, stream, axis);
+            dispatch_smem_pipe_h2_cd<C, D, RX, G, K + 2, Khi>(k, x, w, o, N, stream, axis, use_3d);
         }
     }
 }
 
 template <int C, int DBF, int RX = RXV, int G = GVAL, int K = 3, int Khi = 127>
 static void dispatch_smem_pipe_h2_dbf(int k, const half *x, const half *w, half *o, int N, int D,
-                                      cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
+                                      cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (K <= Khi)
     {
@@ -409,7 +410,7 @@ static void dispatch_smem_pipe_h2_dbf(int k, const half *x, const half *w, half 
         {
             constexpr int CBH = dw1d_cbh(C);
             constexpr int DB = DBF * RX; // columns per block along W dimension
-            const int NLines = N * D;
+            const int NLines = use_3d ? N * D * D : N * D;
             dim3 b(CBH, DBF);
             dim3 g((NLines + G - 1) / G, (D + DB - 1) / DB, (C / 2) / CBH); // pipelined: G rows per block
             const size_t smem_ph = (size_t)2 * (DB + K - 1) * CT * sizeof(half2);
@@ -429,42 +430,42 @@ static void dispatch_smem_pipe_h2_dbf(int k, const half *x, const half *w, half 
         }
         else
         {
-            dispatch_smem_pipe_h2_dbf<C, DBF, RX, G, K + 2, Khi>(k, x, w, o, N, D, stream, axis);
+            dispatch_smem_pipe_h2_dbf<C, DBF, RX, G, K + 2, Khi>(k, x, w, o, N, D, stream, axis, use_3d);
         }
     }
 }
 
 template <int C, int Klo, int Khi, int RX = RXV, int G = GVAL, int DBF = 1, int DBFhi = TX>
 static void dispatch_smem_pipe_h2_c(int dbf, int k, const half *x, const half *w, half *o, int N, int D,
-                                    cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
+                                    cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
         {
-            dispatch_smem_pipe_h2_dbf<C, DBF, RX, G, Klo, Khi>(k, x, w, o, N, D, stream, axis);
+            dispatch_smem_pipe_h2_dbf<C, DBF, RX, G, Klo, Khi>(k, x, w, o, N, D, stream, axis, use_3d);
         }
         else
         {
-            dispatch_smem_pipe_h2_c<C, Klo, Khi, RX, G, DBF + 1, DBFhi>(dbf, k, x, w, o, N, D, stream, axis);
+            dispatch_smem_pipe_h2_c<C, Klo, Khi, RX, G, DBF + 1, DBFhi>(dbf, k, x, w, o, N, D, stream, axis, use_3d);
         }
     }
 }
 
 template <int Klo = 3, int Khi = 127, int RX = RXV, int G = GVAL, int C = 32, int Chi = 128>
 static void dispatch_smem_pipe_h2(int c, int d, int k, const half *x, const half *w, half *o, int N,
-                                  cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
+                                  cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     if constexpr (C <= Chi)
     {
         if (c == C)
         {
             const int dbf = dw1d_dbf(d, RX);
-            dispatch_smem_pipe_h2_c<C, Klo, Khi, RX, G>(dbf, k, x, w, o, N, d, stream, axis);
+            dispatch_smem_pipe_h2_c<C, Klo, Khi, RX, G>(dbf, k, x, w, o, N, d, stream, axis, use_3d);
         }
         else
         {
-            dispatch_smem_pipe_h2<Klo, Khi, RX, G, C + 32, Chi>(c, d, k, x, w, o, N, stream, axis);
+            dispatch_smem_pipe_h2<Klo, Khi, RX, G, C + 32, Chi>(c, d, k, x, w, o, N, stream, axis, use_3d);
         }
     }
 }
@@ -476,40 +477,40 @@ static void dispatch_smem_pipe_h2(int c, int d, int k, const half *x, const half
 // Klo/Khi template args above) in its own TU, so ninja builds them in parallel.
 // The routers pick the TU whose range contains the runtime k. K buckets are chosen
 // so the per-slice work (~sum of K, since the K-loop is fully unrolled) is balanced.
-void dw1d_f32_slice0(int c, int d, int k, const float *x, const float *w, float *o, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_f32_slice1(int c, int d, int k, const float *x, const float *w, float *o, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_f32_slice2(int c, int d, int k, const float *x, const float *w, float *o, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_f32_slice3(int c, int d, int k, const float *x, const float *w, float *o, int N, cudaStream_t stream, Dw1dAxis axis);
+void dw1d_f32_slice0(int c, int d, int k, const float *x, const float *w, float *o, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_f32_slice1(int c, int d, int k, const float *x, const float *w, float *o, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_f32_slice2(int c, int d, int k, const float *x, const float *w, float *o, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_f32_slice3(int c, int d, int k, const float *x, const float *w, float *o, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
 
-void dw1d_pipe_h2_slice0(int c, int d, int k, const half *x, const half *w, half *o, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_pipe_h2_slice1(int c, int d, int k, const half *x, const half *w, half *o, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_pipe_h2_slice2(int c, int d, int k, const half *x, const half *w, half *o, int N, cudaStream_t stream, Dw1dAxis axis);
-void dw1d_pipe_h2_slice3(int c, int d, int k, const half *x, const half *w, half *o, int N, cudaStream_t stream, Dw1dAxis axis);
+void dw1d_pipe_h2_slice0(int c, int d, int k, const half *x, const half *w, half *o, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_pipe_h2_slice1(int c, int d, int k, const half *x, const half *w, half *o, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_pipe_h2_slice2(int c, int d, int k, const half *x, const half *w, half *o, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
+void dw1d_pipe_h2_slice3(int c, int d, int k, const half *x, const half *w, half *o, int N, cudaStream_t stream, Dw1dAxis axis, bool use_3d = false);
 
 static inline void dispatch_smem_f32_mt(int c, int d, int k, const float *x, const float *w, float *o, int N,
-                                        cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
+                                        cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     k = dw1d_clampK(k, d); // K > D is degenerate; clamp to largest odd <= D (warns once)
     if (k <= 63)
-        dw1d_f32_slice0(c, d, k, x, w, o, N, stream, axis);
+        dw1d_f32_slice0(c, d, k, x, w, o, N, stream, axis, use_3d);
     else if (k <= 91)
-        dw1d_f32_slice1(c, d, k, x, w, o, N, stream, axis);
+        dw1d_f32_slice1(c, d, k, x, w, o, N, stream, axis, use_3d);
     else if (k <= 113)
-        dw1d_f32_slice2(c, d, k, x, w, o, N, stream, axis);
+        dw1d_f32_slice2(c, d, k, x, w, o, N, stream, axis, use_3d);
     else
-        dw1d_f32_slice3(c, d, k, x, w, o, N, stream, axis);
+        dw1d_f32_slice3(c, d, k, x, w, o, N, stream, axis, use_3d);
 }
 
 static inline void dispatch_smem_pipe_h2_mt(int c, int d, int k, const half *x, const half *w, half *o, int N,
-                                            cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
+                                            cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false)
 {
     k = dw1d_clampK(k, d);
     if (k <= 63)
-        dw1d_pipe_h2_slice0(c, d, k, x, w, o, N, stream, axis);
+        dw1d_pipe_h2_slice0(c, d, k, x, w, o, N, stream, axis, use_3d);
     else if (k <= 91)
-        dw1d_pipe_h2_slice1(c, d, k, x, w, o, N, stream, axis);
+        dw1d_pipe_h2_slice1(c, d, k, x, w, o, N, stream, axis, use_3d);
     else if (k <= 113)
-        dw1d_pipe_h2_slice2(c, d, k, x, w, o, N, stream, axis);
+        dw1d_pipe_h2_slice2(c, d, k, x, w, o, N, stream, axis, use_3d);
     else
-        dw1d_pipe_h2_slice3(c, d, k, x, w, o, N, stream, axis);
+        dw1d_pipe_h2_slice3(c, d, k, x, w, o, N, stream, axis, use_3d);
 }
