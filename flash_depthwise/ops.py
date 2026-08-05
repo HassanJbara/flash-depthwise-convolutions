@@ -9,7 +9,7 @@ torch.ops.load_library(str(so_path))
 
 
 def dw_1d(
-    x: torch.Tensor, w: torch.Tensor, axis: Literal[0, 1] = 0, use_3d: bool = False
+    x: torch.Tensor, w: torch.Tensor, axis: Literal[0, 1, 2] = 0, use_3d: bool = False
 ) -> torch.Tensor:
     return torch.ops.flash_depthwise.dw_1d(x, w, axis, use_3d)
 
@@ -21,7 +21,7 @@ def dw_1d_fused(
 
 
 def dw_1d_half_pipe(
-    x: torch.Tensor, w: torch.Tensor, axis: Literal[0, 1] = 0, use_3d: bool = False
+    x: torch.Tensor, w: torch.Tensor, axis: Literal[0, 1, 2] = 0, use_3d: bool = False
 ) -> torch.Tensor:
     return torch.ops.flash_depthwise.dw_1d_half_pipe(x, w, axis, use_3d)
 

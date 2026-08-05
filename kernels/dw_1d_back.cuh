@@ -33,7 +33,7 @@
 //   dW (split-K partial):   p        = sum_rx vc[rx] * xw[oc0+rx+kx]       -> atomicAdd dwp[kx]
 // One smem atomicAdd/thread/kx (contenders = DBT threads sharing a channel), then the block
 // flushes dwp[k][ch] to global dW with one atomicAdd per (k,ch).
-template <int K, int RX, int CB, int DBT, bool IsH>
+template <int K, int RX, int CB, int DBT, Dw1dAxis Axis>
 __global__ void dw1d_fused_back_f32(const float *__restrict__ x, const float *__restrict__ w,
                                     const float *__restrict__ v, float *__restrict__ dW,
                                     float *__restrict__ dX, int C, int D)
@@ -45,7 +45,13 @@ __global__ void dw1d_fused_back_f32(const float *__restrict__ x, const float *__
     float (*xw)[CB] = reinterpret_cast<float (*)[CB]>(smf + SW * CB);      // [SW][CB] x (halo)
     float (*dwp)[CB] = reinterpret_cast<float (*)[CB]>(smf + 2 * SW * CB); // [K][CB] partial dW
 
-    const int T = IsH ? D : 1; // compile-time with IsH: W folds T=1, H is runtime D (see dw1d_f32)
+    long long T;
+    if constexpr (Axis == Dw1dAxis::W)
+        T = 1;
+    else if constexpr (Axis == Dw1dAxis::H)
+        T = D;
+    else
+        T = D * D;
     const int r = K / 2;
     const int ch = threadIdx.x;                   // channel within block
     const int c = blockIdx.z * CB + ch;           // global channel
@@ -115,7 +121,7 @@ __global__ void dw1d_fused_back_f32(const float *__restrict__ x, const float *__
 // ---- B) standalone dW (paired with the forward kernel for dX) ---------------
 // Same split-K partial-then-atomic scheme as the fused dW half, but loads v CENTER only
 // (no halo — dW never slides v) and no dX/w. This is the honest "separate" traffic: v+x read.
-template <int K, int RX, int CB, int DBT, bool IsH>
+template <int K, int RX, int CB, int DBT, Dw1dAxis Axis>
 __global__ void dw1d_dW_f32(const float *__restrict__ x, const float *__restrict__ v,
                             float *__restrict__ dW, int C, int D)
 {
@@ -126,7 +132,13 @@ __global__ void dw1d_dW_f32(const float *__restrict__ x, const float *__restrict
     float (*vc)[CB] = reinterpret_cast<float (*)[CB]>(smd + SW * CB);         // [DB][CB] v (center)
     float (*dwp)[CB] = reinterpret_cast<float (*)[CB]>(smd + (SW + DB) * CB); // [K][CB] partial dW
 
-    const int T = IsH ? D : 1;
+    long long T;
+    if constexpr (Axis == Dw1dAxis::W)
+        T = 1;
+    else if constexpr (Axis == Dw1dAxis::H)
+        T = D;
+    else
+        T = D * D;
     const int r = K / 2;
     const int ch = threadIdx.x;
     const int c = blockIdx.z * CB + ch;
@@ -190,15 +202,21 @@ static void dispatch_fused_back_f32(int k, const float *x, const float *w, const
             const size_t smem = (size_t)(2 * SW + K) * CBF * sizeof(float);
             if (axis == Dw1dAxis::W)
             {
-                cudaFuncSetAttribute(dw1d_fused_back_f32<K, RX, CBF, DBF, false>,
+                cudaFuncSetAttribute(dw1d_fused_back_f32<K, RX, CBF, DBF, Dw1dAxis::W>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_f32<K, RX, CBF, DBF, false><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D);
+                dw1d_fused_back_f32<K, RX, CBF, DBF, Dw1dAxis::W><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D);
+            }
+            else if (axis == Dw1dAxis::H)
+            {
+                cudaFuncSetAttribute(dw1d_fused_back_f32<K, RX, CBF, DBF, Dw1dAxis::H>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+                dw1d_fused_back_f32<K, RX, CBF, DBF, Dw1dAxis::H><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_fused_back_f32<K, RX, CBF, DBF, true>,
+                cudaFuncSetAttribute(dw1d_fused_back_f32<K, RX, CBF, DBF, Dw1dAxis::Z>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_f32<K, RX, CBF, DBF, true><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D);
+                dw1d_fused_back_f32<K, RX, CBF, DBF, Dw1dAxis::Z><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D);
             }
         }
         else
@@ -223,15 +241,21 @@ static void dispatch_dW_f32(int k, const float *x, const float *v, float *dW, in
             const size_t smem = (size_t)(SW + DB + K) * CBF * sizeof(float);
             if (axis == Dw1dAxis::W)
             {
-                cudaFuncSetAttribute(dw1d_dW_f32<K, RX, CBF, DBF, false>,
+                cudaFuncSetAttribute(dw1d_dW_f32<K, RX, CBF, DBF, Dw1dAxis::W>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_f32<K, RX, CBF, DBF, false><<<g, b, smem, stream>>>(x, v, dW, C, D);
+                dw1d_dW_f32<K, RX, CBF, DBF, Dw1dAxis::W><<<g, b, smem, stream>>>(x, v, dW, C, D);
+            }
+            else if (axis == Dw1dAxis::H)
+            {
+                cudaFuncSetAttribute(dw1d_dW_f32<K, RX, CBF, DBF, Dw1dAxis::H>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+                dw1d_dW_f32<K, RX, CBF, DBF, Dw1dAxis::H><<<g, b, smem, stream>>>(x, v, dW, C, D);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_dW_f32<K, RX, CBF, DBF, true>,
+                cudaFuncSetAttribute(dw1d_dW_f32<K, RX, CBF, DBF, Dw1dAxis::Z>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_f32<K, RX, CBF, DBF, true><<<g, b, smem, stream>>>(x, v, dW, C, D);
+                dw1d_dW_f32<K, RX, CBF, DBF, Dw1dAxis::Z><<<g, b, smem, stream>>>(x, v, dW, C, D);
             }
         }
         else
@@ -245,7 +269,7 @@ static void dispatch_dW_f32(int k, const float *x, const float *v, float *dW, in
 // reuses it across the chunk's KC taps: shared loads drop from K*RX to (K/KC)*(RX+KC-1) (~3x @KC=8).
 // The rolling [KC][CB] dwp keeps smem small (2 blocks/SM up to K=127). The register window is
 // clamped to SW-1 so the trailing partial chunk never reads OOB (those lanes feed kx>=K, unused).
-template <int K, int RX, int CB, int DBT, int KC, bool IsH>
+template <int K, int RX, int CB, int DBT, int KC, Dw1dAxis Axis>
 __global__ void dw1d_dW_f32_r(const float *__restrict__ x, const float *__restrict__ v,
                               float *__restrict__ dW, int C, int D)
 {
@@ -256,7 +280,13 @@ __global__ void dw1d_dW_f32_r(const float *__restrict__ x, const float *__restri
     float (*vc)[CB] = reinterpret_cast<float (*)[CB]>(smd + SW * CB);         // [DB][CB]
     float (*dwp)[CB] = reinterpret_cast<float (*)[CB]>(smd + (SW + DB) * CB); // [KC][CB]
 
-    const int T = IsH ? D : 1;
+    long long T;
+    if constexpr (Axis == Dw1dAxis::W)
+        T = 1;
+    else if constexpr (Axis == Dw1dAxis::H)
+        T = D;
+    else
+        T = D * D;
     const int r = K / 2;
     const int ch = threadIdx.x;
     const int c = blockIdx.z * CB + ch;
@@ -339,15 +369,21 @@ static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, 
             const size_t smem = (size_t)(SW + DB + KCc) * CBF * sizeof(float);
             if (axis == Dw1dAxis::W)
             {
-                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, false>,
+                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, Dw1dAxis::W>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, false><<<g, b, smem, stream>>>(x, v, dW, C, D);
+                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, Dw1dAxis::W><<<g, b, smem, stream>>>(x, v, dW, C, D);
+            }
+            else if (axis == Dw1dAxis::H)
+            {
+                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, Dw1dAxis::H>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, Dw1dAxis::H><<<g, b, smem, stream>>>(x, v, dW, C, D);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, true>,
+                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, Dw1dAxis::Z>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, true><<<g, b, smem, stream>>>(x, v, dW, C, D);
+                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, Dw1dAxis::Z><<<g, b, smem, stream>>>(x, v, dW, C, D);
             }
         }
         else
@@ -532,7 +568,7 @@ static inline void dispatch_back_f32(int c, int d, int k, const float *x, const 
 // the real channels 2*c and 2*c+1). dispatch_back_h2 down-converts the scratch to fp16.
 
 // ---- A) fused dX + dW (one pass, small K) — h2 I/O, float2 accum ------------
-template <int K, int RX, int CB, int DBT, bool IsH>
+template <int K, int RX, int CB, int DBT, Dw1dAxis Axis>
 __global__ void dw1d_fused_back_h2(const half *__restrict__ x, const half *__restrict__ w,
                                    const half *__restrict__ v, float *__restrict__ dW,
                                    half *__restrict__ dX, int C, int D)
@@ -547,7 +583,13 @@ __global__ void dw1d_fused_back_h2(const half *__restrict__ x, const half *__res
     float (*dwx)[CB] = reinterpret_cast<float (*)[CB]>(smf + 2 * SW * CB);          // [K][CB]
     float (*dwy)[CB] = reinterpret_cast<float (*)[CB]>(smf + 2 * SW * CB + K * CB); // [K][CB]
 
-    const int T = IsH ? D : 1;
+    long long T;
+    if constexpr (Axis == Dw1dAxis::W)
+        T = 1;
+    else if constexpr (Axis == Dw1dAxis::H)
+        T = D;
+    else
+        T = D * D;
     const int r = K / 2;
     const int Ch = C / 2;                         // half2-channels
     const int ch = threadIdx.x;                   // half2-channel within block
@@ -630,7 +672,7 @@ __global__ void dw1d_fused_back_h2(const half *__restrict__ x, const half *__res
 }
 
 // ---- B) standalone dW (atomic reference, paired with the forward for dX) ----
-template <int K, int RX, int CB, int DBT, bool IsH>
+template <int K, int RX, int CB, int DBT, Dw1dAxis Axis>
 __global__ void dw1d_dW_h2(const half *__restrict__ x, const half *__restrict__ v,
                            float *__restrict__ dW, int C, int D)
 {
@@ -642,7 +684,13 @@ __global__ void dw1d_dW_h2(const half *__restrict__ x, const half *__restrict__ 
     float (*dwx)[CB] = reinterpret_cast<float (*)[CB]>(smd + (SW + DB) * CB);          // [K][CB] SoA partial
     float (*dwy)[CB] = reinterpret_cast<float (*)[CB]>(smd + (SW + DB) * CB + K * CB); // [K][CB] SoA partial
 
-    const int T = IsH ? D : 1;
+    long long T;
+    if constexpr (Axis == Dw1dAxis::W)
+        T = 1;
+    else if constexpr (Axis == Dw1dAxis::H)
+        T = D;
+    else
+        T = D * D;
     const int r = K / 2;
     const int Ch = C / 2;
     const int ch = threadIdx.x;
@@ -706,7 +754,7 @@ __global__ void dw1d_dW_h2(const half *__restrict__ x, const half *__restrict__ 
 // (as float2, converted from the half2 smem) and reuse across the chunk's KC taps, so
 // shared LOADS drop from K*RX to (K/KC)*(RX+KC-1). The rolling [KC][CB] SoA partial (see below)
 // keeps smem small; v stays register-cached; the window index is clamped to SW-1.
-template <int K, int RX, int CB, int DBT, int KC, bool IsH>
+template <int K, int RX, int CB, int DBT, int KC, Dw1dAxis Axis>
 __launch_bounds__(CB *DBT, 2) // guarantee >=2 blocks/SM (cap regs to 65536/(512*2)=64): the staged xr[]
     __global__ void dw1d_dW_h2_r(const half *__restrict__ x, const half *__restrict__ v,
                                  float *__restrict__ dW, int C, int D)
@@ -722,7 +770,13 @@ __launch_bounds__(CB *DBT, 2) // guarantee >=2 blocks/SM (cap regs to 65536/(512
     float (*dwx)[CB] = reinterpret_cast<float (*)[CB]>(smd + (SW + DB) * CB);           // [KC][CB]
     float (*dwy)[CB] = reinterpret_cast<float (*)[CB]>(smd + (SW + DB) * CB + KC * CB); // [KC][CB]
 
-    const int T = IsH ? D : 1;
+    long long T;
+    if constexpr (Axis == Dw1dAxis::W)
+        T = 1;
+    else if constexpr (Axis == Dw1dAxis::H)
+        T = D;
+    else
+        T = (long long)D * D;
     const int r = K / 2;
     const int Ch = C / 2;
     const int ch = threadIdx.x;
@@ -819,15 +873,21 @@ static void dispatch_fused_back_h2(int k, const half *x, const half *w, const ha
             const size_t smem = (size_t)(2 * SW * CBH) * sizeof(half2) + (size_t)(K * CBH) * sizeof(float2);
             if (axis == Dw1dAxis::W)
             {
-                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, false>,
+                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, Dw1dAxis::W>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_h2<K, RX, CBH, DBF, false><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D);
+                dw1d_fused_back_h2<K, RX, CBH, DBF, Dw1dAxis::W><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D);
+            }
+            else if (axis == Dw1dAxis::H)
+            {
+                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, Dw1dAxis::H>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+                dw1d_fused_back_h2<K, RX, CBH, DBF, Dw1dAxis::H><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, true>,
+                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, Dw1dAxis::Z>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_h2<K, RX, CBH, DBF, true><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D);
+                dw1d_fused_back_h2<K, RX, CBH, DBF, Dw1dAxis::Z><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D);
             }
         }
         else
@@ -852,15 +912,21 @@ static void dispatch_dW_h2(int k, const half *x, const half *v, float *dW, int N
             const size_t smem = (size_t)((SW + DB) * CBH) * sizeof(half2) + (size_t)(K * CBH) * sizeof(float2);
             if (axis == Dw1dAxis::W)
             {
-                cudaFuncSetAttribute(dw1d_dW_h2<K, RX, CBH, DBF, false>,
+                cudaFuncSetAttribute(dw1d_dW_h2<K, RX, CBH, DBF, Dw1dAxis::W>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_h2<K, RX, CBH, DBF, false><<<g, b, smem, stream>>>(x, v, dW, C, D);
+                dw1d_dW_h2<K, RX, CBH, DBF, Dw1dAxis::W><<<g, b, smem, stream>>>(x, v, dW, C, D);
+            }
+            else if (axis == Dw1dAxis::H)
+            {
+                cudaFuncSetAttribute(dw1d_dW_h2<K, RX, CBH, DBF, Dw1dAxis::H>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+                dw1d_dW_h2<K, RX, CBH, DBF, Dw1dAxis::H><<<g, b, smem, stream>>>(x, v, dW, C, D);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_dW_h2<K, RX, CBH, DBF, true>,
+                cudaFuncSetAttribute(dw1d_dW_h2<K, RX, CBH, DBF, Dw1dAxis::Z>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_h2<K, RX, CBH, DBF, true><<<g, b, smem, stream>>>(x, v, dW, C, D);
+                dw1d_dW_h2<K, RX, CBH, DBF, Dw1dAxis::Z><<<g, b, smem, stream>>>(x, v, dW, C, D);
             }
         }
         else
@@ -899,15 +965,21 @@ static void dispatch_dW_h2_r(int k, const half *x, const half *v, float *dW, int
             const size_t smem = (size_t)((SW + DB) * CBH) * sizeof(half2) + (size_t)(KCc * CBH) * sizeof(float2);
             if (axis == Dw1dAxis::W)
             {
-                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, false>,
+                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, Dw1dAxis::W>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, false><<<g, b, smem, stream>>>(x, v, dW, C, D);
+                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, Dw1dAxis::W><<<g, b, smem, stream>>>(x, v, dW, C, D);
+            }
+            else if (axis == Dw1dAxis::H)
+            {
+                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, Dw1dAxis::H>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, Dw1dAxis::H><<<g, b, smem, stream>>>(x, v, dW, C, D);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, true>,
+                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, Dw1dAxis::Z>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, true><<<g, b, smem, stream>>>(x, v, dW, C, D);
+                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, Dw1dAxis::Z><<<g, b, smem, stream>>>(x, v, dW, C, D);
             }
         }
         else

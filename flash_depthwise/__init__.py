@@ -14,7 +14,7 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         torch._check(x.dtype == torch.float)
         torch._check(w.dtype == torch.float)
         torch._check(x.device == w.device)
-        torch._check(axis in (0, 1))
+        torch._check(axis in (0, 1, 2))
         return torch.empty_like(x)
 
     @torch.library.register_fake("flash_depthwise::dw_1d_half_pipe")
@@ -22,7 +22,7 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         torch._check(x.dtype == torch.float16)
         torch._check(w.dtype == torch.float16)
         torch._check(x.device == w.device)
-        torch._check(axis in (0, 1))
+        torch._check(axis in (0, 1, 2))
         return torch.empty_like(x)
 
     @torch.library.register_fake("flash_depthwise::dw_1d_fused")
@@ -52,7 +52,7 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         torch._check(w.dtype == torch.float)
         torch._check(grad.device == x.device)
         torch._check(x.device == w.device)
-        torch._check(axis in (0, 1))
+        torch._check(axis in (0, 1, 2))
         return torch.empty_like(x), torch.empty_like(w)
 
     @torch.library.register_fake("flash_depthwise::dw_1d_back_half")
@@ -62,7 +62,7 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         torch._check(w.dtype == torch.float16)
         torch._check(grad.device == x.device)
         torch._check(x.device == w.device)
-        torch._check(axis in (0, 1))
+        torch._check(axis in (0, 1, 2))
         return torch.empty_like(x), torch.empty_like(w)
 
     @torch.library.register_fake("flash_depthwise::dw_1d_fused_back")

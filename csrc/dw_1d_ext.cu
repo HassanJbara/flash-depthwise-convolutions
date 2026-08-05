@@ -30,12 +30,14 @@ torch::stable::Tensor dw_1d_cuda(
         STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
     }
     STD_TORCH_CHECK(w.dim() == 2);
-    STD_TORCH_CHECK(axis == 0 || axis == 1, "axis must be 0 (width) or 1 (height)");
+    STD_TORCH_CHECK(axis == 0 || axis == 1 || axis == 2, "axis must be 0 (width), 1 (height), or 2 (depth)");
+    STD_TORCH_CHECK(axis != 2 || use_3d, "axis=2 (depth) is only valid for 3D mode");
 
     torch::stable::Tensor x_contig = torch::stable::contiguous(x);
     torch::stable::Tensor w_contig = torch::stable::contiguous(w);
     torch::stable::Tensor out = torch::stable::empty_like(x_contig);
-    Dw1dAxis dw_axis = (axis == 0) ? Dw1dAxis::W : Dw1dAxis::H;
+    Dw1dAxis dw_axis = (axis == 0) ? Dw1dAxis::W : (axis == 1) ? Dw1dAxis::H
+                                                               : Dw1dAxis::Z;
 
     const float *x_ptr = x_contig.const_data_ptr<float>();
     const float *w_ptr = w_contig.const_data_ptr<float>();
@@ -216,14 +218,16 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda(
         STD_TORCH_CHECK(grad.dim() == 4, "Expected 4D grad, but got ", grad.dim(), "D");
     }
     STD_TORCH_CHECK(w.dim() == 2);
-    STD_TORCH_CHECK(axis == 0 || axis == 1, "axis must be 0 (width) or 1 (height)");
+    STD_TORCH_CHECK(axis == 0 || axis == 1 || axis == 2, "axis must be 0 (width) or 1 (height) or 2 (depth)");
+    STD_TORCH_CHECK(axis != 2 || use_3d, "axis=2 (depth) is only valid for 3D mode");
 
     torch::stable::Tensor x_contig = torch::stable::contiguous(x);
     torch::stable::Tensor w_contig = torch::stable::contiguous(w);
     torch::stable::Tensor grad_contig = torch::stable::contiguous(grad);
     torch::stable::Tensor dX = torch::stable::empty_like(x_contig);
     torch::stable::Tensor dW = torch::stable::empty_like(w_contig);
-    Dw1dAxis dw_axis = (axis == 0) ? Dw1dAxis::W : Dw1dAxis::H;
+    Dw1dAxis dw_axis = (axis == 0) ? Dw1dAxis::W : (axis == 1) ? Dw1dAxis::H
+                                                               : Dw1dAxis::Z;
 
     const float *x_ptr = x_contig.const_data_ptr<float>();
     const float *w_ptr = w_contig.const_data_ptr<float>();
@@ -274,12 +278,14 @@ torch::stable::Tensor dw_1d_cuda_half_pipe(
         STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
     }
     STD_TORCH_CHECK(w.dim() == 2);
-    STD_TORCH_CHECK(axis == 0 || axis == 1, "axis must be 0 (width) or 1 (height)");
+    STD_TORCH_CHECK(axis == 0 || axis == 1 || axis == 2, "axis must be 0 (width) or 1 (height) or 2 (depth)");
+    STD_TORCH_CHECK(axis != 2 || use_3d, "axis=2 (depth) is only valid for 3D mode");
 
     torch::stable::Tensor x_contig = torch::stable::contiguous(x);
     torch::stable::Tensor w_contig = torch::stable::contiguous(w);
     torch::stable::Tensor out = torch::stable::empty_like(x_contig);
-    Dw1dAxis dw_axis = (axis == 0) ? Dw1dAxis::W : Dw1dAxis::H;
+    Dw1dAxis dw_axis = (axis == 0) ? Dw1dAxis::W : (axis == 1) ? Dw1dAxis::H
+                                                               : Dw1dAxis::Z;
 
     const half *x_ptr = reinterpret_cast<const half *>(x_contig.const_data_ptr<c10::Half>());
     const half *w_ptr = reinterpret_cast<const half *>(w_contig.const_data_ptr<c10::Half>());
@@ -460,14 +466,16 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_half(
         STD_TORCH_CHECK(grad.dim() == 4, "Expected 4D grad, but got ", grad.dim(), "D");
     }
     STD_TORCH_CHECK(w.dim() == 2);
-    STD_TORCH_CHECK(axis == 0 || axis == 1, "axis must be 0 (width) or 1 (height)");
+    STD_TORCH_CHECK(axis == 0 || axis == 1 || axis == 2, "axis must be 0 (width) or 1 (height)");
+    STD_TORCH_CHECK(axis != 2 || use_3d, "axis=2 (depth) is only valid for 3D mode");
 
     torch::stable::Tensor x_contig = torch::stable::contiguous(x);
     torch::stable::Tensor w_contig = torch::stable::contiguous(w);
     torch::stable::Tensor grad_contig = torch::stable::contiguous(grad);
     torch::stable::Tensor dX = torch::stable::empty_like(x_contig);
     torch::stable::Tensor dW = torch::stable::empty_like(w_contig);
-    Dw1dAxis dw_axis = (axis == 0) ? Dw1dAxis::W : Dw1dAxis::H;
+    Dw1dAxis dw_axis = (axis == 0) ? Dw1dAxis::W : (axis == 1) ? Dw1dAxis::H
+                                                               : Dw1dAxis::Z;
 
     const half *x_ptr = reinterpret_cast<const half *>(x_contig.const_data_ptr<c10::Half>());
     const half *w_ptr = reinterpret_cast<const half *>(w_contig.const_data_ptr<c10::Half>());
