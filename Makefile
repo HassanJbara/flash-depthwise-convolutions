@@ -25,7 +25,12 @@ MAIN_SRCS   := main.cu $(MAIN_SLICES)
 MAIN_OBJS   := $(patsubst */%.cu,$(BUILD)/%.o,$(MAIN_SRCS))
 MAIN_BIN    := $(BUILD)/dwtest
 
-.PHONY: all main header run clean
+.PHONY: all main header run clean slices
+
+# Regenerate slices/slice_*.cu + kernels/*_slices.gen.cuh from gen_slices.py (repo root).
+# Run this whenever K_BUCKETS/S_VALUES/FAMILIES change there, or after a fresh checkout.
+slices:
+	python3 $(CURDIR)/gen_slices.py
 
 all: main
 main: $(MAIN_BIN)
