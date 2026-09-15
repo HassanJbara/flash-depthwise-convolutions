@@ -59,8 +59,8 @@ static inline void dispatch_fused_wh(int c, int d, int k, const float *x, const 
         const int nb = (int)((Neff - s < SB) ? (Neff - s) : SB); // last slab may be short
         const float *xs = x + (size_t)s * imgsz;
         float *os = out + (size_t)s * imgsz;
-        dispatch_smem_f32(c, d, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, false); // W: x   -> mid
-        dispatch_smem_f32(c, d, k, mid, w_h, os, nb, stream, Dw1dAxis::H, false); // H: mid -> out
+        dispatch_smem_f32_mt(c, d, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, false); // W: x   -> mid
+        dispatch_smem_f32_mt(c, d, k, mid, w_h, os, nb, stream, Dw1dAxis::H, false); // H: mid -> out
     }
     cudaFreeAsync(mid, stream);
 }
@@ -106,7 +106,7 @@ static inline void dispatch_fused_wh_back(int c, int d, int k, const float *x, c
         const float *douts = dout + (size_t)s * imgsz;
         float *dxs = dx + (size_t)s * imgsz;
         // recompute the forward W intermediate for this slab (stays L2-resident for the H backward)
-        dispatch_smem_f32(c, d, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, false);
+        dispatch_smem_f32_mt(c, d, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, false);
         // back through H: (mid, w_h; dout) -> dmid (dX) + dw_h (dW, accumulated)
         dispatch_back_f32(c, d, k, mid, w_h, dmid, dw_h, douts, nb, stream, Dw1dAxis::H, false, false);
         // back through W: (x, w_w; dmid) -> dx (dX) + dw_w (dW, accumulated)
