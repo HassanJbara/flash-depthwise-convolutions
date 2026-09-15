@@ -7,23 +7,35 @@ __version__ = "0.1.0"
 
 _SENTINEL = "_flash_depthwise_registrations_done"
 
+
+def _dw1d_out_shape(x, axis, use_3d, stride):
+    # Mirrors csrc/dw_1d_ext.cu: working_dim is the tensor dim whose extent shrinks to
+    # Dout=(D-1)//stride+1 at stride>1 (same-style padding, pad=K//2).
+    working_dim = (3 - axis) if use_3d else (2 - axis)
+    D = x.shape[working_dim]
+    dout = (D - 1) // stride + 1
+    shape = list(x.shape)
+    shape[working_dim] = dout
+    return shape
+
+
 if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
 
     @torch.library.register_fake("flash_depthwise::dw_1d")
-    def _(x, w, axis, use_3d):
+    def _(x, w, axis, use_3d, stride=1):
         torch._check(x.dtype == torch.float)
         torch._check(w.dtype == torch.float)
         torch._check(x.device == w.device)
         torch._check(axis in (0, 1, 2))
-        return torch.empty_like(x)
+        return x.new_empty(_dw1d_out_shape(x, axis, use_3d, stride))
 
     @torch.library.register_fake("flash_depthwise::dw_1d_half_pipe")
-    def _(x, w, axis, use_3d):
+    def _(x, w, axis, use_3d, stride=1):
         torch._check(x.dtype == torch.float16)
         torch._check(w.dtype == torch.float16)
         torch._check(x.device == w.device)
         torch._check(axis in (0, 1, 2))
-        return torch.empty_like(x)
+        return x.new_empty(_dw1d_out_shape(x, axis, use_3d, stride))
 
     @torch.library.register_fake("flash_depthwise::dw_1d_fused")
     def _(x, w_w, w_h, use_3d):
@@ -46,7 +58,7 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         return torch.empty_like(x)
 
     @torch.library.register_fake("flash_depthwise::dw_1d_back")
-    def _(grad, x, w, axis, use_3d):
+    def _(grad, x, w, axis, use_3d, stride=1):
         torch._check(grad.dtype == torch.float)
         torch._check(x.dtype == torch.float)
         torch._check(w.dtype == torch.float)
@@ -56,7 +68,7 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         return torch.empty_like(x), torch.empty_like(w)
 
     @torch.library.register_fake("flash_depthwise::dw_1d_back_half")
-    def _(grad, x, w, axis, use_3d):
+    def _(grad, x, w, axis, use_3d, stride=1):
         torch._check(grad.dtype == torch.float16)
         torch._check(x.dtype == torch.float16)
         torch._check(w.dtype == torch.float16)
@@ -92,18 +104,18 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
     def _backward_f32(ctx, grad):
         x, w = ctx.saved_tensors
         grad_x, grad_w = torch.ops.flash_depthwise.dw_1d_back(
-            grad, x, w, ctx.axis, ctx.use_3d
+            grad, x, w, ctx.axis, ctx.use_3d, ctx.stride
         )
-        # dw_1d has three inputs (x, w, axis) -> return three grads; axis is non-differentiable.
-        return grad_x, grad_w, None, None
+        # dw_1d has four inputs (x, w, axis, use_3d, stride) -> return five grads; only x/w are differentiable.
+        return grad_x, grad_w, None, None, None
 
     def _backward_half(ctx, grad):
         x, w = ctx.saved_tensors
         grad_x, grad_w = torch.ops.flash_depthwise.dw_1d_back_half(
-            grad, x, w, ctx.axis, ctx.use_3d
+            grad, x, w, ctx.axis, ctx.use_3d, ctx.stride
         )
-        # dw_1d has three inputs (x, w, axis) -> return three grads; axis is non-differentiable.
-        return grad_x, grad_w, None, None
+        # dw_1d has four inputs (x, w, axis, use_3d, stride) -> return five grads; only x/w are differentiable.
+        return grad_x, grad_w, None, None, None
 
     def _backward_fused(ctx, grad):
         x, w_w, w_h = ctx.saved_tensors
@@ -120,10 +132,11 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         return grad_x, grad_w_w, grad_w_h, None
 
     def _setup_context(ctx, inputs, output):
-        x, w, axis, use_3d = inputs
-        # save_for_backward only accepts tensors; axis is an int, so stash it on ctx directly.
+        x, w, axis, use_3d, stride = inputs
+        # save_for_backward only accepts tensors; the rest are stashed on ctx directly.
         ctx.axis = axis
         ctx.use_3d = use_3d
+        ctx.stride = stride
         # The backward kernel always computes BOTH grads: dX needs w, dW needs x.
         ctx.save_for_backward(x, w)
 

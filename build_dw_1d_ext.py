@@ -89,6 +89,19 @@ def main() -> None:
     if args.print_output:
         print(f"output: {build_dir / 'flash_depthwise_ext.so'}")
 
+    import importlib.util
+    import sys
+
+    _gen_slices_spec = importlib.util.spec_from_file_location(
+        "gen_slices", ROOT / "gen_slices.py"
+    )
+    gen_slices = importlib.util.module_from_spec(_gen_slices_spec)
+    sys.modules["gen_slices"] = (
+        gen_slices  # dataclass() needs sys.modules[cls.__module__]
+    )
+    _gen_slices_spec.loader.exec_module(gen_slices)
+    gen_slices.main()  # regenerate slices/slice_*.cu + kernels/*_slices.gen.cuh before every build
+
     sources = [str(ROOT / "csrc" / "dw_1d_ext.cu")]
     sources += sorted(str(p) for p in (ROOT / "slices").glob("slice_*.cu"))
 

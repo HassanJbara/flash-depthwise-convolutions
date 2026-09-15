@@ -1,3 +1,5 @@
+import importlib.util
+import sys
 from pathlib import Path
 
 import torch
@@ -8,9 +10,16 @@ ROOT = Path(__file__).resolve().parent
 torch_version = torch.__version__.replace(".", "").split("+")[0]
 cuda_version = torch.version.cuda.replace(".", "")
 
-import gen_slices  # regenerate slices/slice_*.cu + kernels/*_slices.gen.cuh before every build
-
-gen_slices.main()
+# setup.py's cwd isn't guaranteed to be on sys.path when pip execs it as a build-backend
+# string (not `python setup.py ...`), so a plain `import gen_slices` fails there; load it
+# by explicit file path instead.
+_gen_slices_spec = importlib.util.spec_from_file_location(
+    "gen_slices", ROOT / "gen_slices.py"
+)
+gen_slices = importlib.util.module_from_spec(_gen_slices_spec)
+sys.modules["gen_slices"] = gen_slices  # dataclass() needs sys.modules[cls.__module__]
+_gen_slices_spec.loader.exec_module(gen_slices)
+gen_slices.main()  # regenerate slices/slice_*.cu + kernels/*_slices.gen.cuh before every build
 
 sources = ["csrc/dw_1d_ext.cu"] + sorted(
     str(p.relative_to(ROOT)) for p in (ROOT / "slices").glob("slice_*.cu")

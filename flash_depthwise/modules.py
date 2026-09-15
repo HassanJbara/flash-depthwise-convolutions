@@ -13,13 +13,20 @@ _FORWARD_FUNCS = {
 
 class DepthwiseConv1d(torch.nn.Module):
     def __init__(
-        self, channels, kernel_size, axis: Literal[0, 1, 2], use_3d=False, fused=False
+        self,
+        channels,
+        kernel_size,
+        axis: Literal[0, 1, 2],
+        use_3d=False,
+        fused=False,
+        stride=1,
     ):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.empty(kernel_size, channels))
         self.axis = axis
         self.use_3d = use_3d
         self.fused = fused
+        self.stride = stride
         torch.nn.init.kaiming_uniform_(self.weight)
 
     def forward(self, x):
@@ -31,4 +38,4 @@ class DepthwiseConv1d(torch.nn.Module):
         w = (
             self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
         )  # for autocast
-        return fn(x, w, self.axis, self.use_3d)
+        return fn(x, w, self.axis, self.use_3d, self.stride)
