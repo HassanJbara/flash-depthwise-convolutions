@@ -488,7 +488,8 @@ static void dispatch_smem_pipe_h2_dbf(int k, const half *x, const half *w, half 
             const int Dout = dw1d_stride_dout(D, S);
             dim3 b(CBH, DBF);
             dim3 g((NLines + G - 1) / G, (Dout + DB - 1) / DB, (C / 2) / CBH); // pipelined: G rows per block
-            const size_t smem_ph = (size_t)2 * (DB + K - 1) * CT * sizeof(half2);
+            constexpr int SW = (DB - 1) * S + K;
+            const size_t smem_ph = (size_t)2 * SW * CT * sizeof(half2);
 
             if (axis == Dw1dAxis::W)
             {
