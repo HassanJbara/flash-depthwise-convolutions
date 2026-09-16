@@ -116,6 +116,35 @@ static inline void dispatch_fused_wh_back(int c, int d, int k, const float *x, c
     cudaFreeAsync(dmid, stream);
 }
 
+// ---- ADAPTIVE SB: pick the slab size by D (see the h2 twin below for the fp16 thresholds) -------
+// SB=2 is only optimal around D~128+; small D is launch-overhead-bound so a bigger SB wins there.
+// Measured directly (csrc/test_adaptive_sb.cu, D in {32,64}, N in {16..256}, K=9): the optimal SB
+// per D bucket does NOT depend on batch size in the tested range -- SB=32 wins uniformly at D<=32
+// (SB=64 is consistently WORSE, not better, so bigger is not always better) and SB=8 wins uniformly
+// at D<=64. Keep this as flat per-D buckets, not a batch-size formula.
+static inline void dispatch_fused_wh_adaptive(int c, int d, int k, const float *x, const float *w_w,
+                                              const float *w_h, float *out, int N, cudaStream_t stream = 0, bool use_3d = false)
+{
+    if (d <= 32)
+        dispatch_fused_wh<32>(c, d, k, x, w_w, w_h, out, N, stream, use_3d);
+    else if (d <= 64)
+        dispatch_fused_wh<8>(c, d, k, x, w_w, w_h, out, N, stream, use_3d);
+    else
+        dispatch_fused_wh<2>(c, d, k, x, w_w, w_h, out, N, stream, use_3d);
+}
+
+static inline void dispatch_fused_wh_back_adaptive(int c, int d, int k, const float *x, const float *w_w,
+                                                   const float *w_h, const float *dout, float *dx,
+                                                   float *dw_w, float *dw_h, int N, cudaStream_t stream = 0, bool use_3d = false)
+{
+    if (d <= 32)
+        dispatch_fused_wh_back<32>(c, d, k, x, w_w, w_h, dout, dx, dw_w, dw_h, N, stream, use_3d);
+    else if (d <= 64)
+        dispatch_fused_wh_back<8>(c, d, k, x, w_w, w_h, dout, dx, dw_w, dw_h, N, stream, use_3d);
+    else
+        dispatch_fused_wh_back<2>(c, d, k, x, w_w, w_h, dout, dx, dw_w, dw_h, N, stream, use_3d);
+}
+
 // ---- fused separable W->H, half2 (fp16) forward -----------------------------------------------
 // fp16 twin of dispatch_fused_wh. Same slab-blocked / L2-resident-intermediate design, but built on
 // the deployed pipelined h2 forward (dispatch_smem_pipe_h2_mt -- the slice router the standalone
@@ -196,4 +225,36 @@ static inline void dispatch_fused_wh_back_h2(int c, int d, int k, const half *x,
     cudaFreeAsync(dmid, stream);
     cudaFreeAsync(dWf_w, stream);
     cudaFreeAsync(dWf_h, stream);
+}
+
+// ---- ADAPTIVE SB (h2 twin) ----------------------------------------------------------------
+// Validated directly (csrc/test_h2_sb.cu, D in {32,64,128,256}, N in {16,64}, K=9): SB=32 wins at
+// D<=32, SB=16 at D<=64, SB=4 at D<=128 (matches the original doc-tuned flat default, which was
+// benchmarked around D=128), SB=2 above that -- consistent at both N=16 and N=64, so no batch-size
+// term needed here either (same finding as the f32 side).
+static inline void dispatch_fused_wh_h2_adaptive(int c, int d, int k, const half *x, const half *w_w,
+                                                 const half *w_h, half *out, int N, cudaStream_t stream = 0, bool use_3d = false)
+{
+    if (d <= 32)
+        dispatch_fused_wh_h2<32>(c, d, k, x, w_w, w_h, out, N, stream, use_3d);
+    else if (d <= 64)
+        dispatch_fused_wh_h2<16>(c, d, k, x, w_w, w_h, out, N, stream, use_3d);
+    else if (d <= 128)
+        dispatch_fused_wh_h2<4>(c, d, k, x, w_w, w_h, out, N, stream, use_3d);
+    else
+        dispatch_fused_wh_h2<2>(c, d, k, x, w_w, w_h, out, N, stream, use_3d);
+}
+
+static inline void dispatch_fused_wh_back_h2_adaptive(int c, int d, int k, const half *x, const half *w_w,
+                                                      const half *w_h, const half *dout, half *dx,
+                                                      half *dw_w, half *dw_h, int N, cudaStream_t stream = 0, bool use_3d = false)
+{
+    if (d <= 32)
+        dispatch_fused_wh_back_h2<32>(c, d, k, x, w_w, w_h, dout, dx, dw_w, dw_h, N, stream, use_3d);
+    else if (d <= 64)
+        dispatch_fused_wh_back_h2<16>(c, d, k, x, w_w, w_h, dout, dx, dw_w, dw_h, N, stream, use_3d);
+    else if (d <= 128)
+        dispatch_fused_wh_back_h2<4>(c, d, k, x, w_w, w_h, dout, dx, dw_w, dw_h, N, stream, use_3d);
+    else
+        dispatch_fused_wh_back_h2<2>(c, d, k, x, w_w, w_h, dout, dx, dw_w, dw_h, N, stream, use_3d);
 }

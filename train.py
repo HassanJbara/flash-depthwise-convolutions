@@ -5,7 +5,7 @@ import sys
 import time
 
 # Force imports to resolve from installed packages, not the repo source tree.
-REPO_ROOT = "/home/qtf9562/projects/flash_depthwise_convolutions"
+REPO_ROOT = "/home/ubuntu/projects/flash_depthwise_convolutions"
 repo_root_abs = os.path.abspath(REPO_ROOT)
 cleaned = []
 for p in sys.path:
@@ -32,7 +32,7 @@ from torchvision.datasets import CIFAR10
 from torchvision.transforms import ToTensor
 from tqdm import tqdm
 
-from flash_depthwise import dw_1d_fused, dw_1d_fused_half
+from flash_depthwise.modules import DepthwiseConv1d
 
 # torch.backends.cudnn.benchmark = True
 torch.backends.cudnn.allow_tf32 = True
@@ -57,16 +57,13 @@ def argument_parser():
     parser.add_argument(
         "--kernel_size", type=int, default=9, help="Kernel size for convolution layers"
     )
-    parser.add_argument(
-        "--use_fast_layer",
-        action="store_true",
-        help="Use FastLayer instead of NormalLayer",
-    )
+    parser.add_argument("--use_fast_layer", action="store_true")
+    parser.add_argument("--fused", action="store_true")
     return parser
 
 
 class NormalLayer(nn.Module):
-    def __init__(self, input_size, hidden_size, output_size, kernel_size=3):
+    def __init__(self, input_size, hidden_size, output_size, kernel_size=3, **kwargs):
         super(NormalLayer, self).__init__()
         # Normalize the block's input so conv1's output (both conv2's input and the
         # residual) stays near unit scale, keeping the large-fan-in dense convs below.
@@ -98,7 +95,9 @@ class NormalLayer(nn.Module):
 
 
 class FastLayer(nn.Module):
-    def __init__(self, input_size, hidden_size, output_size, kernel_size=3):
+    def __init__(
+        self, input_size, hidden_size, output_size, kernel_size=3, fused=False
+    ):
         super(FastLayer, self).__init__()
         # Normalize the block's input so conv1's output (both the fused op's input and
         # the residual) stays near unit scale, keeping the large-fan-in conv1 bounded.
@@ -109,11 +108,24 @@ class FastLayer(nn.Module):
         self.act = nn.ReLU()
         # Normalize conv1's output so the fused op's input stays bounded too.
         self.norm1 = nn.BatchNorm2d(hidden_size)
-        self.conv2_ww = nn.Parameter(torch.randn(kernel_size, hidden_size))
-        self.conv2_wh = nn.Parameter(torch.randn(kernel_size, hidden_size))
-        self.output_conv = nn.Conv2d(
-            hidden_size, output_size, kernel_size=kernel_size, stride=1, padding="same"
-        )
+        if fused:
+            self.conv2 = DepthwiseConv1d(hidden_size, kernel_size, fused=True)
+        else:
+            self.conv2 = nn.Sequential(
+                DepthwiseConv1d(hidden_size, kernel_size, axis=0),
+                DepthwiseConv1d(hidden_size, kernel_size, axis=1),
+            )
+        # self.output_conv = nn.Conv2d(
+        #     hidden_size, output_size, kernel_size=kernel_size, stride=1, padding="same"
+        # )
+        if fused:
+            self.output_conv = DepthwiseConv1d(hidden_size, kernel_size, fused=True)
+        else:
+            self.output_conv = nn.Sequential(
+                DepthwiseConv1d(hidden_size, kernel_size, axis=0),
+                DepthwiseConv1d(hidden_size, kernel_size, axis=1),
+            )
+        self.output_projection = nn.Conv2d(hidden_size, output_size, kernel_size=1)
         self.norm2 = nn.BatchNorm2d(hidden_size)
 
     def forward(self, x):
@@ -123,16 +135,16 @@ class FastLayer(nn.Module):
         out = self.act(out)
         # Fused kernel expects NHWC logical dims [N, D, H, C], not NCHW.
         out = out.permute(0, 2, 3, 1).contiguous()
-        if out.dtype == torch.float16:
-            out = dw_1d_fused_half(out, self.conv2_ww, self.conv2_wh) + out
-        elif out.dtype == torch.float32:
-            out = dw_1d_fused(out, self.conv2_ww, self.conv2_wh) + out
-        else:
-            raise TypeError(f"Unsupported dtype for fused op: {out.dtype}")
+        out = self.conv2(out) + out
         out = out.permute(0, 3, 1, 2).contiguous(memory_format=torch.channels_last)
         out = self.norm2(out)
         out = self.act(out)
+        out = out.permute(0, 2, 3, 1).contiguous()  # free, already contiguous
         out = self.output_conv(out)
+        out = out.permute(0, 3, 1, 2).contiguous(
+            memory_format=torch.channels_last
+        )  # free, already contiguous
+        out = self.output_projection(out)
         return out
 
 
@@ -145,6 +157,7 @@ class SimpleModel(nn.Module):
         num_layers,
         kernel_size=3,
         use_fast_layer=False,
+        fused=False,
     ):
         super(SimpleModel, self).__init__()
         if use_fast_layer:
@@ -159,6 +172,7 @@ class SimpleModel(nn.Module):
                     hidden_size,
                     output_size if i == num_layers - 1 else hidden_size,
                     kernel_size=kernel_size,
+                    fused=fused,
                 )
                 for i in range(num_layers)
             ]
@@ -250,6 +264,7 @@ if __name__ == "__main__":
             args.num_layers,
             kernel_size=args.kernel_size,
             use_fast_layer=args.use_fast_layer,
+            fused=args.fused,
         )
         .to(device)
         .to(dtype)
@@ -257,7 +272,9 @@ if __name__ == "__main__":
     )
     model = torch.compile(model, mode="max-autotune", fullgraph=True)
 
-    optimizer = optim.Adam(model.parameters(), lr=0.001)
+    optimizer = optim.Adam(
+        model.parameters(), lr=0.001, eps=1e-04
+    )  # eps should be 1e-08 in float32
     criterion = nn.CrossEntropyLoss()
 
     print(f"Training {'Normal' if not args.use_fast_layer else 'Fast'} Model")

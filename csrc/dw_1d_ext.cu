@@ -131,7 +131,7 @@ torch::stable::Tensor dw_1d_fused_cuda(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_fused_wh(C, D, K, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, use_3d);
+    dispatch_fused_wh_adaptive(C, D, K, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, use_3d);
     return out;
 }
 
@@ -200,7 +200,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_fused_wh_back(C, D, K, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, use_3d);
+    dispatch_fused_wh_back_adaptive(C, D, K, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, use_3d);
     return std::make_tuple(dX, dW_w, dW_h);
 }
 
@@ -392,7 +392,7 @@ torch::stable::Tensor dw_1d_fused_half_cuda(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_fused_wh_h2(C, D, K, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, use_3d);
+    dispatch_fused_wh_h2_adaptive(C, D, K, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, use_3d);
     return out;
 }
 
@@ -461,7 +461,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_fused_wh_back_h2(C, D, K, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, use_3d);
+    dispatch_fused_wh_back_h2_adaptive(C, D, K, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, use_3d);
     return std::make_tuple(dX, dW_w, dW_h);
 }
 
