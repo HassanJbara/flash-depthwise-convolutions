@@ -31,38 +31,79 @@
 #include "dw_1d_back.cuh" // unified backward entries dispatch_back_f32 / dispatch_back_h2_accum, reused per axis
 
 // ---- fused separable W->H, slab-blocked with an L2-resident intermediate ----------------------
-// out = conv_H(conv_W(x, w_w), w_h) over the whole NHWC batch. The SB-image scratch is allocated
-// internally on `stream` (cudaMallocAsync) so the caller supplies nothing beyond the input, the two
-// tap sets, and the output. SB (default 2) sizes the L2-resident working set: SB*d*d*c*4 bytes must
-// fit L2 (48 MB on L4) for the fusion to pay off; too large spills L2 and degrades to a plain
-// whole-batch two-pass. Both passes run the same unified dw1d_f32 (axis=W then axis=H).
+// out = conv_H(conv_W(x, w_w, s_w), w_h, s_h) over the whole NHWC batch. The SB-image scratch is
+// allocated internally on `stream` (cudaMallocAsync) so the caller supplies nothing beyond the
+// input, the two tap sets, and the output. SB (default 2) sizes the L2-resident working set:
+// SB*midPlane bytes must fit L2 (48 MB on L4) for the fusion to pay off; too large spills L2 and
+// degrades to a plain whole-batch two-pass.
 //
-// Flat runtime (c, d, k), mirroring dispatch_fused_wh_back below: it delegates each pass to the
-// any-D runtime forward entry dispatch_smem_f32 (DBF-walk under the hood), so it accepts ANY d >= 3,
-// not just multiples of 32. SB occupies the same template slot the h2 twins use.
-// Neither the W-pass (T=1) nor the H-pass (T=D) ever indexes with the leading Z axis as anything
-// but a batch-like fold (see Dw1dAxis in dw_1d.cuh: T only depends on axes AFTER the working one),
-// so a 3D (N,D,D,D,C) call is bit-identical to a 2D (N*D,D,D,C) call with Z folded into the batch
-// count -- the reshape is free (same contiguous memory). Doing so lets the slab loop below always
-// chunk at ONE-PLANE granularity (imgsz=d*d*c), instead of whole cubic volumes (d*d*d*c, which at
-// D=128 is 256 MiB/image -- bigger than L2 by itself, so no SB could ever keep it resident).
+// The slab loop lives HERE, once, parameterized on how a single-axis pass is launched:
+//   pass(spatial2, axis, stride, nb, src, wts, dst)
+// The deployed entry passes a slice-router launcher; a single-TU harness passes a header-only one.
+// Both drive the identical loop, so the strided/non-square plane arithmetic below is what gets
+// tested rather than a copy of it.
+//
+// Per-axis stride makes the three planes DIFFERENT sizes -- this is the whole reason the loop
+// could not simply reuse one imgsz:
+//   in   = H * W    * C
+//   mid  = H * Wout * C   (the W pass shrinks W only)
+//   out  = Hout * Wout * C
+// Neither pass ever indexes the leading Z axis as anything but a batch-like fold (see Dw1dAxis in
+// dw_1d.cuh: T depends only on axes AFTER the working one), so a 3D (N,Z,H,W,C) call is
+// bit-identical to a 2D (N*Z,H,W,C) call with Z folded into the batch count -- the reshape is free
+// (same contiguous memory). That keeps the slab chunking at ONE-PLANE granularity instead of whole
+// cubic volumes (d*d*d*c at D=128 is 256 MiB/image -- bigger than L2 by itself).
+template <int SB, class E, class PassFn>
+static inline void dw1d_fused_slab(int c, const int *spatial, int rank, int sw, int sh,
+                                   const E *x, const E *w_w, const E *w_h, E *out, int N,
+                                   cudaStream_t stream, PassFn &&pass)
+{
+    const int Z = (rank == 3) ? spatial[0] : 1;
+    const int H = spatial[rank - 2];
+    const int W = spatial[rank - 1];
+    const int Wout = dw1d_stride_dout(W, sw);
+    const int Hout = dw1d_stride_dout(H, sh);
+    const long long Neff = (long long)N * Z; // Z folds into the batch; only W and H are convolved
+    const size_t inPlane = (size_t)H * W * c;
+    const size_t midPlane = (size_t)H * Wout * c;
+    const size_t outPlane = (size_t)Hout * Wout * c;
+    const int spIn[2] = {H, W};
+    const int spMid[2] = {H, Wout};
+
+    E *mid = nullptr; // reused SB-plane intermediate (stays L2-resident)
+    cudaMallocAsync(&mid, (size_t)SB * midPlane * sizeof(E), stream);
+    for (long long s = 0; s < Neff; s += SB)
+    {
+        const int nb = (int)((Neff - s < SB) ? (Neff - s) : SB); // last slab may be short
+        pass(spIn, Dw1dAxis::W, sw, nb, x + (size_t)s * inPlane, w_w, mid);
+        pass(spMid, Dw1dAxis::H, sh, nb, (const E *)mid, w_h, out + (size_t)s * outPlane);
+    }
+    cudaFreeAsync(mid, stream);
+}
+
+// Deployed f32 entry: unchanged signature, drives the slab loop through the slice routers.
+// Those routers are square-shaped, so this entry stays stride-1; the strided/non-square form is
+// dispatch_fused_wh_ext below (wiring the deployed path to it needs an _ext slice family).
 template <int SB = 2>
 static inline void dispatch_fused_wh(int c, int d, int k, const float *x, const float *w_w,
                                      const float *w_h, float *out, int N, cudaStream_t stream = 0, bool use_3d = false)
 {
-    const long long Neff = use_3d ? (long long)N * d : N; // fold Z into the batch count for 3D
-    const size_t imgsz = (size_t)d * d * c;               // one Z-plane (== the whole image when !use_3d)
-    float *mid = nullptr;                                 // reused SB-plane intermediate (stays L2-resident)
-    cudaMallocAsync(&mid, (size_t)SB * imgsz * sizeof(float), stream);
-    for (long long s = 0; s < Neff; s += SB)
-    {
-        const int nb = (int)((Neff - s < SB) ? (Neff - s) : SB); // last slab may be short
-        const float *xs = x + (size_t)s * imgsz;
-        float *os = out + (size_t)s * imgsz;
-        dispatch_smem_f32_mt(c, d, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, false); // W: x   -> mid
-        dispatch_smem_f32_mt(c, d, k, mid, w_h, os, nb, stream, Dw1dAxis::H, false); // H: mid -> out
-    }
-    cudaFreeAsync(mid, stream);
+    const int sp[3] = {d, d, d};
+    dw1d_fused_slab<SB>(c, sp, use_3d ? 3 : 2, 1, 1, x, w_w, w_h, out, N, stream,
+                        [&](const int *, Dw1dAxis ax, int st, int nb, const float *src, const float *wts, float *dst)
+                        { dispatch_smem_f32_mt(c, d, k, src, wts, dst, nb, stream, ax, false, st); });
+}
+
+// Any-shape / per-axis-stride f32 entry: header-only single-axis dispatch, so it needs no slices
+// and compiles in one TU when the <Klo,Khi,C,Chi> bounds are narrowed.
+template <int SB = 2, int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int Cc = DW1D_C_STEP, int Chi = DW1D_C_MAX>
+static inline void dispatch_fused_wh_ext(int c, const int *spatial, int rank, int k, int sw, int sh,
+                                         const float *x, const float *w_w, const float *w_h, float *out,
+                                         int N, cudaStream_t stream = 0)
+{
+    dw1d_fused_slab<SB>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream,
+                        [&](const int *s2, Dw1dAxis ax, int st, int nb, const float *src, const float *wts, float *dst)
+                        { dispatch_smem_f32_ext<Klo, Khi, Cc, Chi>(c, s2, 2, k, src, wts, dst, nb, stream, ax, st); });
 }
 
 // ---- fused separable W->H BACKWARD, slab-blocked with L2-resident mid/dmid ---------------------
@@ -160,21 +201,21 @@ template <int SB = 4>
 static inline void dispatch_fused_wh_h2(int c, int d, int k, const half *x, const half *w_w,
                                         const half *w_h, half *out, int N, cudaStream_t stream = 0, bool use_3d = false)
 {
-    // Z-fold trick (see dispatch_fused_wh above): 3D is bit-identical to 2D with Z folded into the
-    // batch count, so the slab loop always chunks at one-plane granularity (2 MiB, same as 2D).
-    const long long Neff = use_3d ? (long long)N * d : N;
-    const size_t imgsz = (size_t)d * d * c;
-    half *mid = nullptr; // reused SB-plane intermediate (stays L2-resident)
-    cudaMallocAsync(&mid, (size_t)SB * imgsz * sizeof(half), stream);
-    for (long long s = 0; s < Neff; s += SB)
-    {
-        const int nb = (int)((Neff - s < SB) ? (Neff - s) : SB); // last slab may be short
-        const half *xs = x + (size_t)s * imgsz;
-        half *os = out + (size_t)s * imgsz;
-        dispatch_smem_pipe_h2_mt(c, d, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, false); // W: x   -> mid
-        dispatch_smem_pipe_h2_mt(c, d, k, mid, w_h, os, nb, stream, Dw1dAxis::H, false); // H: mid -> out
-    }
-    cudaFreeAsync(mid, stream);
+    const int sp[3] = {d, d, d};
+    dw1d_fused_slab<SB>(c, sp, use_3d ? 3 : 2, 1, 1, x, w_w, w_h, out, N, stream,
+                        [&](const int *, Dw1dAxis ax, int st, int nb, const half *src, const half *wts, half *dst)
+                        { dispatch_smem_pipe_h2_mt(c, d, k, src, wts, dst, nb, stream, ax, false, st); });
+}
+
+// Any-shape / per-axis-stride h2 twin of dispatch_fused_wh_ext.
+template <int SB = 4, int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int G = GVAL, int Cc = DW1D_C_STEP, int Chi = DW1D_C_MAX>
+static inline void dispatch_fused_wh_h2_ext(int c, const int *spatial, int rank, int k, int sw, int sh,
+                                            const half *x, const half *w_w, const half *w_h, half *out,
+                                            int N, cudaStream_t stream = 0)
+{
+    dw1d_fused_slab<SB>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream,
+                        [&](const int *s2, Dw1dAxis ax, int st, int nb, const half *src, const half *wts, half *dst)
+                        { dispatch_smem_pipe_h2_ext<Klo, Khi, G, Cc, Chi>(c, s2, 2, k, src, wts, dst, nb, stream, ax, st); });
 }
 
 // ---- fused separable W->H, half2 (fp16) BACKWARD ----------------------------------------------

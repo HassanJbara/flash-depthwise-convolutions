@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -19,7 +20,12 @@ _gen_slices_spec = importlib.util.spec_from_file_location(
 gen_slices = importlib.util.module_from_spec(_gen_slices_spec)
 sys.modules["gen_slices"] = gen_slices  # dataclass() needs sys.modules[cls.__module__]
 _gen_slices_spec.loader.exec_module(gen_slices)
-gen_slices.main()  # regenerate slices/slice_*.cu + kernels/*_slices.gen.cuh before every build
+
+k_min = int(os.environ.get("DW1D_K_MIN", 3))
+k_max = int(os.environ.get("DW1D_K_MAX", 127))
+c_step = int(os.environ.get("DW1D_C_STEP", 32))
+c_max = int(os.environ.get("DW1D_C_MAX", 256))
+gen_slices.main(k_min=k_min, k_max=k_max, c_step=c_step, c_max=c_max)
 
 sources = ["csrc/dw_1d_ext.cu"] + sorted(
     str(p.relative_to(ROOT)) for p in (ROOT / "slices").glob("slice_*.cu")

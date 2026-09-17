@@ -43,6 +43,37 @@ def parse_args() -> argparse.Namespace:
         help="Override Ninja parallelism via MAX_JOBS.",
     )
     parser.add_argument(
+        "--k-min",
+        type=int,
+        default=3,
+        help="Minimum K (odd).",
+    )
+    parser.add_argument(
+        "--k-max",
+        type=int,
+        default=127,
+        help="Maximum K (odd).",
+    )
+    parser.add_argument(
+        "--c-step",
+        type=int,
+        default=32,
+        help="Channel step (multiple of 32).",
+    )
+    parser.add_argument(
+        "--c-max",
+        type=int,
+        default=128,
+        help="Maximum channels (multiple of 32).",
+    )
+    parser.add_argument(
+        "--s-values",
+        type=int,
+        nargs="+",
+        default=[1, 2, 3, 4],
+        help="Stride values to support.",
+    )
+    parser.add_argument(
         "--show-env",
         action="store_true",
         help="Print the active torch/CUDA build environment before compiling.",
@@ -100,7 +131,13 @@ def main() -> None:
         gen_slices  # dataclass() needs sys.modules[cls.__module__]
     )
     _gen_slices_spec.loader.exec_module(gen_slices)
-    gen_slices.main()  # regenerate slices/slice_*.cu + kernels/*_slices.gen.cuh before every build
+    gen_slices.main(
+        k_min=args.k_min,
+        k_max=args.k_max,
+        c_step=args.c_step,
+        c_max=args.c_max,
+        s_values=args.s_values,
+    )
 
     sources = [str(ROOT / "csrc" / "dw_1d_ext.cu")]
     sources += sorted(str(p) for p in (ROOT / "slices").glob("slice_*.cu"))

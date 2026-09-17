@@ -12,25 +12,29 @@
 NVCC      ?= nvcc
 ARCH      ?= sm_89
 NVAL      ?= 64
-NVCCFLAGS ?= -arch=$(ARCH) -O3 --use_fast_math -DNVAL=$(NVAL)
+K_MIN     ?= 3
+K_MAX     ?= 127
+C_STEP    ?= 32
+C_MAX     ?= 128
+NVCCFLAGS ?= -arch=$(ARCH) -O3 --use_fast_math -DNVAL=$(NVAL) -I$(CURDIR)
 
 BUILD     := build
-HEADER    := dw_1d.cuh
+HEADER    := kernels/dw_1d.cuh kernels/dw_1d_config.gen.cuh
 
 # main.cu (forward W harness) resolves its runtime K-routers to these slice TUs:
 #   dispatch_smem_f32_mt     -> slice_f32_{0..3}.cu  (unified dw1d_f32 forward, f32)
 #   dispatch_smem_pipe_h2_mt -> slice_h2_{0..3}.cu   (pipelined h2 forward)
 MAIN_SLICES := $(wildcard slices/slice_f32_*.cu) $(wildcard slices/slice_h2_*.cu)
-MAIN_SRCS   := main.cu $(MAIN_SLICES)
-MAIN_OBJS   := $(patsubst */%.cu,$(BUILD)/%.o,$(MAIN_SRCS))
+MAIN_SRCS   := csrc/main.cu $(MAIN_SLICES)
+MAIN_OBJS   := $(patsubst %.cu,$(BUILD)/%.o,$(MAIN_SRCS))
 MAIN_BIN    := $(BUILD)/dwtest
 
 .PHONY: all main header run clean slices
 
-# Regenerate slices/slice_*.cu + kernels/*_slices.gen.cuh from gen_slices.py (repo root).
-# Run this whenever K_BUCKETS/S_VALUES/FAMILIES change there, or after a fresh checkout.
+# Regenerate slices/slice_*.cu + kernels/*_slices.gen.cuh + kernels/dw_1d_config.gen.cuh from gen_slices.py.
+# Run this whenever K_BUCKETS/S_VALUES/FAMILIES change, or to adjust K_MAX/C_MAX bounds.
 slices:
-	python3 $(CURDIR)/gen_slices.py
+	python3 $(CURDIR)/gen_slices.py --k-min $(K_MIN) --k-max $(K_MAX) --c-step $(C_STEP) --c-max $(C_MAX)
 
 all: main
 main: $(MAIN_BIN)
@@ -48,7 +52,7 @@ $(MAIN_BIN): $(MAIN_OBJS)
 # Compile the header as a standalone CUDA translation unit (no main.cu) to
 # type-check the kernels/dispatchers on their own. The object is discarded.
 header: $(HEADER) | $(BUILD)
-	$(NVCC) $(NVCCFLAGS) -x cu -c $(HEADER) -o $(BUILD)/dw_1d.cuh.o
+	$(NVCC) $(NVCCFLAGS) -x cu -c kernels/dw_1d.cuh -o $(BUILD)/dw_1d.cuh.o
 
 # Build + run:  make run ARGS="7 16 50 10"
 run: $(MAIN_BIN)
