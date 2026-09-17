@@ -95,17 +95,31 @@ static inline void dw1d_fused_slab(int c, const int *spatial, int rank, int sw, 
     cudaFreeAsync(mid, stream);
 }
 
-// Deployed f32 entry: unchanged signature, drives the slab loop through the slice routers.
-// Those routers are square-shaped, so this entry stays stride-1; the strided/non-square form is
-// dispatch_fused_wh_ext below (wiring the deployed path to it needs an _ext slice family).
+// Deployed f32 entry: drives the slab loop through the slice routers. `spatial`/`rank` carry the
+// real extents and s_w/s_h the per-axis stride, so this is now the same generality as the _ext
+// twin below -- that one just skips the slices (single-TU builds).
+static inline void dispatch_fused_wh_shaped(int c, const int *spatial, int rank, int k, int sw, int sh,
+                                            const float *x, const float *w_w, const float *w_h, float *out,
+                                            int N, cudaStream_t stream = 0, int SBsel = 2)
+{
+    auto pass = [&](const int *s2, Dw1dAxis ax, int st, int nb, const float *src, const float *wts, float *dst)
+    { dispatch_smem_f32_mt_ext(c, s2, 2, k, src, wts, dst, nb, stream, ax, st); };
+    if (SBsel >= 32)
+        dw1d_fused_slab<32>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
+    else if (SBsel >= 8)
+        dw1d_fused_slab<8>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
+    else
+        dw1d_fused_slab<2>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
+}
+
 template <int SB = 2>
 static inline void dispatch_fused_wh(int c, int d, int k, const float *x, const float *w_w,
                                      const float *w_h, float *out, int N, cudaStream_t stream = 0, bool use_3d = false)
 {
     const int sp[3] = {d, d, d};
     dw1d_fused_slab<SB>(c, sp, use_3d ? 3 : 2, 1, 1, x, w_w, w_h, out, N, stream,
-                        [&](const int *, Dw1dAxis ax, int st, int nb, const float *src, const float *wts, float *dst)
-                        { dispatch_smem_f32_mt(c, d, k, src, wts, dst, nb, stream, ax, false, st); });
+                        [&](const int *s2, Dw1dAxis ax, int st, int nb, const float *src, const float *wts, float *dst)
+                        { dispatch_smem_f32_mt_ext(c, s2, 2, k, src, wts, dst, nb, stream, ax, st); });
 }
 
 // Any-shape / per-axis-stride f32 entry: header-only single-axis dispatch, so it needs no slices
@@ -169,6 +183,72 @@ static inline void dispatch_fused_wh_back(int c, int d, int k, const float *x, c
     }
     cudaFreeAsync(mid, stream);
     cudaFreeAsync(dmid, stream);
+}
+
+// Deployed any-shape fused backward (slice-routed). Pass structure and extents per pass are
+// identical to dispatch_fused_wh_back_ext below; only the launcher differs.
+static inline void dispatch_fused_wh_back_shaped(int c, const int *spatial, int rank, int k, int sw, int sh,
+                                                 const float *x, const float *w_w, const float *w_h,
+                                                 const float *dout, float *dx, float *dw_w, float *dw_h,
+                                                 int N, cudaStream_t stream = 0, int SB = 2)
+{
+    const Dw1dFusedPlanes p = dw1d_fused_planes(c, spatial, rank, sw, sh, N);
+    const int spIn[2] = {p.H, p.W};
+    const int spMid[2] = {p.H, p.Wout};
+    float *mid = nullptr, *dmid = nullptr;
+    cudaMallocAsync(&mid, (size_t)SB * p.mid * sizeof(float), stream);
+    cudaMallocAsync(&dmid, (size_t)SB * p.mid * sizeof(float), stream);
+    cudaMemsetAsync(dw_w, 0, (size_t)k * c * sizeof(float), stream);
+    cudaMemsetAsync(dw_h, 0, (size_t)k * c * sizeof(float), stream);
+    for (long long s = 0; s < p.Neff; s += SB)
+    {
+        const int nb = (int)((p.Neff - s < SB) ? (p.Neff - s) : SB);
+        const float *xs = x + (size_t)s * p.in;
+        const float *douts = dout + (size_t)s * p.out;
+        float *dxs = dx + (size_t)s * p.in;
+        dispatch_smem_f32_mt_ext(c, spIn, 2, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, sw);
+        dispatch_back_f32_shaped(c, spMid, 2, k, mid, w_h, dmid, dw_h, douts, nb, stream, Dw1dAxis::H, false, sh);
+        dispatch_back_f32_shaped(c, spIn, 2, k, xs, w_w, dxs, dw_w, dmid, nb, stream, Dw1dAxis::W, false, sw);
+    }
+    cudaFreeAsync(mid, stream);
+    cudaFreeAsync(dmid, stream);
+}
+
+// Deployed any-shape h2 fused backward; dW accumulates in FP32 and is down-converted once.
+static inline void dispatch_fused_wh_back_h2_shaped(int c, const int *spatial, int rank, int k, int sw, int sh,
+                                                    const half *x, const half *w_w, const half *w_h,
+                                                    const half *dout, half *dx, half *dw_w, half *dw_h,
+                                                    int N, cudaStream_t stream = 0, int SB = 4)
+{
+    const Dw1dFusedPlanes p = dw1d_fused_planes(c, spatial, rank, sw, sh, N);
+    const int spIn[2] = {p.H, p.W};
+    const int spMid[2] = {p.H, p.Wout};
+    half *mid = nullptr, *dmid = nullptr;
+    cudaMallocAsync(&mid, (size_t)SB * p.mid * sizeof(half), stream);
+    cudaMallocAsync(&dmid, (size_t)SB * p.mid * sizeof(half), stream);
+    float *dWf_w = nullptr, *dWf_h = nullptr;
+    cudaMallocAsync(&dWf_w, (size_t)k * c * sizeof(float), stream);
+    cudaMallocAsync(&dWf_h, (size_t)k * c * sizeof(float), stream);
+    cudaMemsetAsync(dWf_w, 0, (size_t)k * c * sizeof(float), stream);
+    cudaMemsetAsync(dWf_h, 0, (size_t)k * c * sizeof(float), stream);
+    for (long long s = 0; s < p.Neff; s += SB)
+    {
+        const int nb = (int)((p.Neff - s < SB) ? (p.Neff - s) : SB);
+        const half *xs = x + (size_t)s * p.in;
+        const half *douts = dout + (size_t)s * p.out;
+        half *dxs = dx + (size_t)s * p.in;
+        dispatch_smem_pipe_h2_mt_ext(c, spIn, 2, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, sw);
+        dispatch_back_h2_accum_shaped(c, spMid, 2, k, mid, w_h, dmid, dWf_h, douts, nb, stream, Dw1dAxis::H, sh);
+        dispatch_back_h2_accum_shaped(c, spIn, 2, k, xs, w_w, dxs, dWf_w, dmid, nb, stream, Dw1dAxis::W, sw);
+    }
+    const long long n = (long long)k * c;
+    const int nthr = 256, nblk = (int)((n + nthr - 1) / nthr);
+    dw1d_cast_f32_to_h<<<nblk, nthr, 0, stream>>>(dWf_w, dw_w, n);
+    dw1d_cast_f32_to_h<<<nblk, nthr, 0, stream>>>(dWf_h, dw_h, n);
+    cudaFreeAsync(mid, stream);
+    cudaFreeAsync(dmid, stream);
+    cudaFreeAsync(dWf_w, stream);
+    cudaFreeAsync(dWf_h, stream);
 }
 
 // Any-shape / per-axis-stride backward twin of dispatch_fused_wh_ext. Same three-pass structure as
@@ -250,14 +330,31 @@ static inline void dispatch_fused_wh_back_adaptive(int c, int d, int k, const fl
 // mid L2-resident while giving 2x more blocks/launch than SB=2 -- measured ~1.07-1.20x over SB=2 for
 // the h2 forward across K (the block-starved large-K passes benefit most). SB=2 stays optimal for f32
 // because its 4MB images put SB=4 at 32MB, near the L2 edge.
+// Deployed h2 entry; twin of dispatch_fused_wh_shaped.
+static inline void dispatch_fused_wh_h2_shaped(int c, const int *spatial, int rank, int k, int sw, int sh,
+                                               const half *x, const half *w_w, const half *w_h, half *out,
+                                               int N, cudaStream_t stream = 0, int SBsel = 4)
+{
+    auto pass = [&](const int *s2, Dw1dAxis ax, int st, int nb, const half *src, const half *wts, half *dst)
+    { dispatch_smem_pipe_h2_mt_ext(c, s2, 2, k, src, wts, dst, nb, stream, ax, st); };
+    if (SBsel >= 32)
+        dw1d_fused_slab<32>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
+    else if (SBsel >= 16)
+        dw1d_fused_slab<16>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
+    else if (SBsel >= 4)
+        dw1d_fused_slab<4>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
+    else
+        dw1d_fused_slab<2>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
+}
+
 template <int SB = 4>
 static inline void dispatch_fused_wh_h2(int c, int d, int k, const half *x, const half *w_w,
                                         const half *w_h, half *out, int N, cudaStream_t stream = 0, bool use_3d = false)
 {
     const int sp[3] = {d, d, d};
     dw1d_fused_slab<SB>(c, sp, use_3d ? 3 : 2, 1, 1, x, w_w, w_h, out, N, stream,
-                        [&](const int *, Dw1dAxis ax, int st, int nb, const half *src, const half *wts, half *dst)
-                        { dispatch_smem_pipe_h2_mt(c, d, k, src, wts, dst, nb, stream, ax, false, st); });
+                        [&](const int *s2, Dw1dAxis ax, int st, int nb, const half *src, const half *wts, half *dst)
+                        { dispatch_smem_pipe_h2_mt_ext(c, s2, 2, k, src, wts, dst, nb, stream, ax, st); });
 }
 
 // Any-shape / per-axis-stride h2 twin of dispatch_fused_wh_ext.

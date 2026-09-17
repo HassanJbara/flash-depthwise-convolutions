@@ -10,7 +10,6 @@
 //   half2 path, interior fast-path (skip bounds checks), optional compile-time D (DCONST).
 #pragma once
 
-#include <cstdio> // fprintf for the K>D degenerate-conv warning
 #include <cuda_fp16.h>
 #include <cuda_pipeline.h> // cp.async for the double-buffered pipelined variant
 
@@ -340,19 +339,8 @@ __global__ void __launch_bounds__(CT * (128 / RX))
 // grid.x carries the folded non-working-dim count (N*D*D can exceed the 65535 grid.y/z cap);
 // grid.z carries the channel-group count.
 
-static inline int dw1d_clampK(int k, int D)
-{
-    if (k <= D)
-        return k;
-    int kk = D - ((D & 1) ? 0 : 1); // largest odd <= D
-    static bool warned = false;
-    if (!warned)
-    {
-        fprintf(stderr, "[dw1d] warning: K=%d > D=%d; clamping effective K to %d\n", k, D, kk);
-        warned = true;
-    }
-    return kk;
-}
+// K > Dwork needs no special casing: the cooperative smem load zero-pads every position
+// outside [0, D), so a window wider than the line is just a fully padded window.
 
 template <int C, int D, int RX = RXV, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX>
 static void dispatch_smem_f32_cd(int k, const float *x, const float *w, float *o, int N,

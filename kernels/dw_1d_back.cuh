@@ -811,6 +811,27 @@ static inline void dispatch_back_f32(int c, int d, int k, const float *x, const 
     }
 }
 
+// Any-shape twin of dispatch_back_f32, still on the SLICE routers (so it keeps the parallel-build
+// split). `spatial` is the x/dX extents in memory order; v lives in the Dout-space of `axis`.
+static inline void dispatch_back_f32_shaped(int c, const int *spatial, int rank, int k, const float *x,
+                                            const float *w, float *dX, float *dW, const float *v, int N,
+                                            cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W,
+                                            bool zero = true, int s = 1)
+{
+    if (zero)
+        cudaMemsetAsync(dW, 0, (size_t)k * c * sizeof(float), stream);
+
+    if (k <= DW1D_BACK_FUSED_KHI)
+    {
+        dispatch_fused_back_f32_mt_ext(c, spatial, rank, k, x, w, v, dW, dX, N, stream, axis, s);
+    }
+    else
+    {
+        dispatch_dX_f32_mt_ext(c, spatial, rank, k, w, v, dX, N, stream, axis, s);
+        dispatch_dW_f32_r_mt_ext(c, spatial, rank, k, x, v, dW, N, stream, axis, s);
+    }
+}
+
 // Any-shape twin of dispatch_back_f32, on the header-only _ext entries (no slices), so a caller
 // that needs non-square/strided passes can reach the same K envelope in a single TU.
 template <int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int Cc = DW1D_C_STEP, int Chi = DW1D_C_MAX>
@@ -1713,6 +1734,22 @@ static inline void dispatch_back_h2_accum(int c, int d, int k, const half *x, co
     }
 }
 
+// Any-shape twin of dispatch_back_h2_accum, still on the SLICE routers.
+static inline void dispatch_back_h2_accum_shaped(int c, const int *spatial, int rank, int k, const half *x,
+                                                 const half *w, half *dX, float *dWf, const half *v, int N,
+                                                 cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1)
+{
+    if (k <= DW1D_BACK_H2_FUSED_KHI)
+    {
+        dispatch_fused_back_h2_mt_ext(c, spatial, rank, k, x, w, v, dWf, dX, N, stream, axis, s);
+    }
+    else
+    {
+        dispatch_dX_h2_mt_ext(c, spatial, rank, k, w, v, dX, N, stream, axis, s);
+        dispatch_dW_h2_r_mt_ext(c, spatial, rank, k, x, v, dWf, N, stream, axis, s);
+    }
+}
+
 // Any-shape twin of dispatch_back_h2_accum, on the header-only _ext entries (no slices).
 template <int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int Cc = DW1D_C_STEP, int Chi = DW1D_C_MAX>
 static inline void dispatch_back_h2_accum_ext(int c, const int *spatial, int rank, int k, const half *x,
@@ -1743,6 +1780,23 @@ static inline void dispatch_back_h2_mt(int c, int d, int k, const half *x, const
     cudaMemsetAsync(dWf, 0, (size_t)k * c * sizeof(float), stream);
 
     dispatch_back_h2_accum(c, d, k, x, w, dX, dWf, v, N, stream, axis, use_3d, s);
+
+    const long long n = (long long)k * c;
+    const int nthr2 = 256, nblk2 = (int)((n + nthr2 - 1) / nthr2);
+    dw1d_cast_f32_to_h<<<nblk2, nthr2, 0, stream>>>(dWf, dW, n);
+    cudaFreeAsync(dWf, stream);
+}
+
+// Any-shape twin of dispatch_back_h2_mt (owns the fp32 dW scratch and the fp16 down-convert).
+static inline void dispatch_back_h2_mt_shaped(int c, const int *spatial, int rank, int k, const half *x,
+                                              const half *w, half *dX, half *dW, const half *v, int N,
+                                              cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1)
+{
+    float *dWf = nullptr;
+    cudaMallocAsync(&dWf, (size_t)k * c * sizeof(float), stream);
+    cudaMemsetAsync(dWf, 0, (size_t)k * c * sizeof(float), stream);
+
+    dispatch_back_h2_accum_shaped(c, spatial, rank, k, x, w, dX, dWf, v, N, stream, axis, s);
 
     const long long n = (long long)k * c;
     const int nthr2 = 256, nblk2 = (int)((n + nthr2 - 1) / nthr2);
