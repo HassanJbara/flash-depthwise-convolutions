@@ -71,7 +71,6 @@ class Family:
     cwalk_extra: list[str]  # extra template args after <Klo, Khi, S>
     params: list[tuple[str, str]]  # (type, name) tensor params, in call order
     mt_name: str  # dispatch_*_mt function name
-    clamp_k: bool = False  # forward routers clamp K>D; backward ones don't
 
 
 FAMILIES = [
@@ -84,7 +83,6 @@ FAMILIES = [
         cwalk_extra=[],
         params=[("const float *", "x"), ("const float *", "w"), ("float *", "o")],
         mt_name="dispatch_smem_f32_mt",
-        clamp_k=True,
     ),
     Family(
         key="fwd_h2",
@@ -95,7 +93,6 @@ FAMILIES = [
         cwalk_extra=["GVAL"],
         params=[("const half *", "x"), ("const half *", "w"), ("half *", "o")],
         mt_name="dispatch_smem_pipe_h2_mt",
-        clamp_k=True,
     ),
     Family(
         key="back_fused_f32",
@@ -219,10 +216,10 @@ def gen_slice_files(config: BuildConfig) -> list[pathlib.Path]:
                     BANNER
                     + f"// {fam.key}: K in [{klo}, {khi}], stride S={s}.\n"
                     + f'#include "{fam.header}"\n\n'
-                    + f"void {fn}(int c, int d, int k, {param_decl_list(fam)}, int N, "
-                    + "cudaStream_t stream, Dw1dAxis axis, bool use_3d)\n"
+                    + f"void {fn}(int c, Dw1dExtents e, int k, {param_decl_list(fam)}, "
+                    + "cudaStream_t stream, Dw1dAxis axis)\n"
                     + "{\n"
-                    + f"    {fam.cwalk}<{targs}>(c, d, k, {param_name_list(fam)}, N, stream, axis, use_3d);\n"
+                    + f"    {fam.cwalk}_ext<{targs}>(c, k, {param_name_list(fam)}, e, stream, axis);\n"
                     + "}\n"
                 )
                 path = SLICES_DIR / slice_file_name(fam, s, bucket)
@@ -235,7 +232,9 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
     lines = [BANNER]
     lines.append(
         "// Each dw1d_*_slice_s{S}_{bucket} below is one (stride, K-range) translation unit\n"
-        "// (see gen_slices.py); the _mt routers below pick the right one at runtime.\n"
+        "// (see gen_slices.py); the _mt_ext routers below pick the right one at runtime.\n"
+        "// _mt_ext takes the spatial extents (memory order, 2D {H,W} / 3D {Z,H,W}) so a pass can\n"
+        "// run on a NON-SQUARE tensor; _mt is the square-shaped wrapper kept for existing callers.\n"
     )
     for fam in families:
         lines.append(f"// -- {fam.key} --\n")
@@ -243,22 +242,24 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
             for bucket, _, _ in config.k_buckets:
                 fn = slice_fn_name(fam, s, bucket)
                 lines.append(
-                    f"void {fn}(int c, int d, int k, {param_decl_list(fam)}, int N, "
-                    f"cudaStream_t stream, Dw1dAxis axis, bool use_3d);\n"
+                    f"void {fn}(int c, Dw1dExtents e, int k, {param_decl_list(fam)}, "
+                    f"cudaStream_t stream, Dw1dAxis axis);\n"
                 )
         lines.append("\n")
 
     for fam in families:
-        arg_decls = f"int c, int d, int k, {param_decl_list(fam)}, int N"
+        ext_name = f"{fam.mt_name}_ext"
+        arg_decls = (
+            f"int c, const int *spatial, int rank, int k, {param_decl_list(fam)}, int N"
+        )
         lines.append(
-            f"static inline void {fam.mt_name}({arg_decls}, cudaStream_t stream = 0,\n"
-            f"                                {' ' * (len(fam.mt_name) - 8)}Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false, int s = 1)\n"
+            f"static inline void {ext_name}({arg_decls}, cudaStream_t stream = 0,\n"
+            f"                                {' ' * (len(ext_name) - 8)}Dw1dAxis axis = Dw1dAxis::W, int s = 1)\n"
             "{\n"
         )
-        if fam.clamp_k:
-            lines.append(
-                "    k = dw1d_clampK(k, d); // K > D is degenerate; clamp to largest odd <= D (warns once)\n"
-            )
+        lines.append(
+            "    const Dw1dExtents e = dw1d_extents(spatial, rank, (int)axis, s, N);\n"
+        )
         for i, s in enumerate(config.s_values):
             branch = "if" if i == 0 else "else if"
             if s == config.s_values[-1]:
@@ -271,14 +272,24 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
                 fn = slice_fn_name(fam, s, bucket)
                 if bucket == config.k_buckets[-1][0]:
                     lines.append(
-                        f"        else\n            {fn}(c, d, k, {param_name_list(fam)}, N, stream, axis, use_3d);\n"
+                        f"        else\n            {fn}(c, e, k, {param_name_list(fam)}, stream, axis);\n"
                     )
                 else:
                     lines.append(
-                        f"        {kbranch} (k <= {khi})\n            {fn}(c, d, k, {param_name_list(fam)}, N, stream, axis, use_3d);\n"
+                        f"        {kbranch} (k <= {khi})\n            {fn}(c, e, k, {param_name_list(fam)}, stream, axis);\n"
                     )
             lines.append("    }\n")
         lines.append("}\n\n")
+
+        sq_decls = f"int c, int d, int k, {param_decl_list(fam)}, int N"
+        lines.append(
+            f"static inline void {fam.mt_name}({sq_decls}, cudaStream_t stream = 0,\n"
+            f"                                {' ' * (len(fam.mt_name) - 8)}Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false, int s = 1)\n"
+            "{\n"
+            "    const int sp[3] = {d, d, d};\n"
+            f"    {ext_name}(c, sp, use_3d ? 3 : 2, k, {param_name_list(fam)}, N, stream, axis, s);\n"
+            "}\n\n"
+        )
 
     text = "".join(lines)
     path = KERNELS_DIR / out_name

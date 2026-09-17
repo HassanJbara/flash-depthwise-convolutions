@@ -19,9 +19,16 @@ def dw_1d(
 
 
 def dw_1d_fused(
-    x: torch.Tensor, w_w: torch.Tensor, w_h: torch.Tensor, use_3d: bool = False
+    x: torch.Tensor,
+    w_w: torch.Tensor,
+    w_h: torch.Tensor,
+    use_3d: bool = False,
+    stride_w: int = 1,
+    stride_h: int = 1,
 ) -> torch.Tensor:
-    return torch.ops.flash_depthwise.dw_1d_fused(x, w_w, w_h, use_3d)
+    return torch.ops.flash_depthwise.dw_1d_fused(
+        x, w_w, w_h, use_3d, stride_w, stride_h
+    )
 
 
 def dw_1d_half_pipe(
@@ -35,6 +42,13 @@ def dw_1d_half_pipe(
 
 
 def dw_1d_fused_half(
-    x: torch.Tensor, w_w: torch.Tensor, w_h: torch.Tensor, use_3d: bool = False
+    x: torch.Tensor,
+    w_w: torch.Tensor,
+    w_h: torch.Tensor,
+    use_3d: bool = False,
+    stride_w: int = 1,
+    stride_h: int = 1,
 ) -> torch.Tensor:
-    return torch.ops.flash_depthwise.dw_1d_fused_half(x, w_w, w_h, use_3d)
+    return torch.ops.flash_depthwise.dw_1d_fused_half(
+        x, w_w, w_h, use_3d, stride_w, stride_h
+    )

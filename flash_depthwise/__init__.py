@@ -19,6 +19,16 @@ def _dw1d_out_shape(x, axis, use_3d, stride):
     return shape
 
 
+def _dw1d_fused_out_shape(x, use_3d, stride_w, stride_h):
+    # Fused convolves W then H; in memory order H is dim rank-1 and W is dim rank
+    # (2D NHWC -> dims 1,2; 3D NZHWC -> dims 2,3). Z folds into the batch, untouched.
+    rank = 3 if use_3d else 2
+    shape = list(x.shape)
+    shape[rank] = (shape[rank] - 1) // stride_w + 1
+    shape[rank - 1] = (shape[rank - 1] - 1) // stride_h + 1
+    return shape
+
+
 if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
 
     @torch.library.register_fake("flash_depthwise::dw_1d")
@@ -38,24 +48,24 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         return x.new_empty(_dw1d_out_shape(x, axis, use_3d, stride))
 
     @torch.library.register_fake("flash_depthwise::dw_1d_fused")
-    def _(x, w_w, w_h, use_3d):
+    def _(x, w_w, w_h, use_3d, stride_w=1, stride_h=1):
         torch._check(w_w.shape[1] == w_h.shape[1])  # channels match
         torch._check(x.dtype == torch.float)
         torch._check(w_w.dtype == torch.float)
         torch._check(w_h.dtype == torch.float)
         torch._check(x.device == w_w.device)
         torch._check(x.device == w_h.device)
-        return torch.empty_like(x)
+        return x.new_empty(_dw1d_fused_out_shape(x, use_3d, stride_w, stride_h))
 
     @torch.library.register_fake("flash_depthwise::dw_1d_fused_half")
-    def _(x, w_w, w_h, use_3d):
+    def _(x, w_w, w_h, use_3d, stride_w=1, stride_h=1):
         torch._check(w_w.shape[1] == w_h.shape[1])  # channels match
         torch._check(x.dtype == torch.float16)
         torch._check(w_w.dtype == torch.float16)
         torch._check(w_h.dtype == torch.float16)
         torch._check(x.device == w_w.device)
         torch._check(x.device == w_h.device)
-        return torch.empty_like(x)
+        return x.new_empty(_dw1d_fused_out_shape(x, use_3d, stride_w, stride_h))
 
     @torch.library.register_fake("flash_depthwise::dw_1d_back")
     def _(grad, x, w, axis, use_3d, stride=1):
@@ -78,7 +88,7 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         return torch.empty_like(x), torch.empty_like(w)
 
     @torch.library.register_fake("flash_depthwise::dw_1d_fused_back")
-    def _(grad, x, w_w, w_h, use_3d):
+    def _(grad, x, w_w, w_h, use_3d, stride_w=1, stride_h=1):
         torch._check(w_w.shape[1] == w_h.shape[1])  # channels match
         torch._check(grad.dtype == torch.float)
         torch._check(x.dtype == torch.float)
@@ -90,7 +100,7 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         return torch.empty_like(x), torch.empty_like(w_w), torch.empty_like(w_h)
 
     @torch.library.register_fake("flash_depthwise::dw_1d_fused_back_half")
-    def _(grad, x, w_w, w_h, use_3d):
+    def _(grad, x, w_w, w_h, use_3d, stride_w=1, stride_h=1):
         torch._check(w_w.shape[1] == w_h.shape[1])  # channels match
         torch._check(grad.dtype == torch.float16)
         torch._check(x.dtype == torch.float16)
@@ -120,16 +130,17 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
     def _backward_fused(ctx, grad):
         x, w_w, w_h = ctx.saved_tensors
         grad_x, grad_w_w, grad_w_h = torch.ops.flash_depthwise.dw_1d_fused_back(
-            grad, x, w_w, w_h, ctx.use_3d
+            grad, x, w_w, w_h, ctx.use_3d, ctx.stride_w, ctx.stride_h
         )
-        return grad_x, grad_w_w, grad_w_h, None
+        # inputs are (x, w_w, w_h, use_3d, stride_w, stride_h) -> six grads.
+        return grad_x, grad_w_w, grad_w_h, None, None, None
 
     def _backward_fused_half(ctx, grad):
         x, w_w, w_h = ctx.saved_tensors
         grad_x, grad_w_w, grad_w_h = torch.ops.flash_depthwise.dw_1d_fused_back_half(
-            grad, x, w_w, w_h, ctx.use_3d
+            grad, x, w_w, w_h, ctx.use_3d, ctx.stride_w, ctx.stride_h
         )
-        return grad_x, grad_w_w, grad_w_h, None
+        return grad_x, grad_w_w, grad_w_h, None, None, None
 
     def _setup_context(ctx, inputs, output):
         x, w, axis, use_3d, stride = inputs
@@ -141,8 +152,10 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         ctx.save_for_backward(x, w)
 
     def _setup_context_fused(ctx, inputs, output):
-        x, w_w, w_h, use_3d = inputs
+        x, w_w, w_h, use_3d, stride_w, stride_h = inputs
         ctx.use_3d = use_3d
+        ctx.stride_w = stride_w
+        ctx.stride_h = stride_h
         ctx.save_for_backward(x, w_w, w_h)
 
     torch.library.register_autograd(
