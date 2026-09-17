@@ -1,93 +1,95 @@
 # 1D depthwise conv (`dw_1d.cuh`) — design & findings
 
-Target: NVIDIA L4 (Ada, sm_89). Op: 1D depthwise conv along a single spatial axis of an NHWC
-tensor `x[N][H][W][C]` with `H=W=D` (N=64, C=64, D=128, weights `w[K][C]`). The forward f32
-kernel is axis-agnostic: the SAME body runs the W-pass or the H-pass, selected by a
-compile-time factor `T` (see **Layout & indexing**). Goal was flat scaling in K toward a
-compute-bound regime.
+Op: 1D depthwise conv along ONE spatial axis of an NHWC tensor (2D `x[N][H][W][C]` or 3D
+`x[N][Z][H][W][C]`), weights `w[K][C]`, odd K in [3,127], same-style padding (`pad = K/2`), stride
+`S` in {1,2,3,4}. Spatial extents are independent — nothing requires `H==W`.
 
-Source is split for parallel builds: kernels + dispatchers live in the header `dw_1d.cuh`;
-`main.cu` is the test/bench harness; `slices/slice_*.cu` each instantiate one K-range in its own
-translation unit so `nvcc` compiles the instantiation tree across cores.
+> **The tables below were recorded on an L4 (300 GB/s, 48 MB L2); the current box is an L40S
+> (864 GB/s, 96 MB L2).** Absolute GB/s and the "% of roofline" conclusions have not been
+> re-measured there. Ratios and crossovers should hold; the absolutes do not.
 
-Build: `make` (harness -> `build/dwtest`), `make header` (type-check `dw_1d.cuh` on its own),
-`make run ARGS="K TX iters warmup"`; override arch/size via `make ARCH=sm_89 NVAL=64`.
-Run: `./build/dwtest [K TX iters warmup]` (no args = K sweep 31..D step 4).
+Kernels + dispatchers live in `dw_1d.cuh`; `slices/slice_*.cu` each instantiate one
+(K-bucket, stride) in its own TU so nvcc compiles the tree across cores. Removed/reference-only
+variants live in `dw_1d_alt.cuh`.
 
-## Kernel variants
+## Build / run
 
-- **register-only** (removed; formerly `dw1d_f32/h2` + `BENCH_REG=1`): each thread owned 1
-  channel + RX=8 output columns and loaded a `win[RX+K-1]` register window once. Cratered at
-  K≈50–60: the window array grows with K → register pressure/occupancy collapse + local-memory
-  spills. Deleted — the `dw1d_f32` name is now **reused** for the tiled-smem kernel below.
+| | |
+|---|---|
+| single-TU harness (fastest loop, no slices) | `nvcc -arch=sm_89 -O3 --use_fast_math -I. -DNVAL=8 -DKVAL=9 -DCVAL=64 csrc/main_rect.cu -o /tmp/rect` (~10 s; `-DUSE_H2` fp16, `-DUSE_SQUARE` square wrapper) |
+| run it | `/tmp/rect <check\|bench\|dump> H W Z axis S iters warmup` (Z=0 => 2D; axis 0=W 1=H 2=Z) |
+| sliced harness | `make -j$(nproc)` -> `./build/dwtest [K D iters warmup]` (no args = K sweep 3..D step 4) |
+| type-check only | `make header` |
 
-- **tiled smem** (`dw1d_f32` for f32, `dw1d_smem_h2` for h2): one block owns CB≤CT=32 channels
-  + `DB = DBT*RX` positions of one folded line along the working axis. Stage the tile + its K-1
-  halo into smem once, `__syncthreads()`, then K smem loads/output. Register use is O(RX),
-  constant in K → no spill cliff. Flat ~230 GB/s to K≈75, then declines. `dw1d_f32` is the
-  unified W/H kernel (see **Layout & indexing**); `dw1d_smem_h2` is still W-only
-  (`rowbase = blockIdx.x*D`).
+Pinning both K bounds and both C bounds (`dispatch_smem_f32<K,K,C,C>`) collapses the instantiation
+tree to a single point — that is what makes the single-TU harness compile in seconds.
 
-- **~~smem + register sliding-window~~** (removed): chunked the K taps to cut smem loads.
-  Correct but zero speedup — smem bandwidth was never the limiter (see profiling). Deleted.
+## Kernels
 
-- **double-buffered cp.async pipeline** (`dw1d_smem_pipe_f32/h2`): each block does G=2 rows,
-  prefetches row g+1 into a 2nd smem buffer (cp.async) while computing row g, so DRAM stays
-  busy through the compute phase. Needs `__launch_bounds__(CT*(128/RX))` (else h2 hits
-  `cudaErrorLaunchOutOfResources` >128 regs at high K) and smem opt-in via
-  `cudaFuncAttributeMaxDynamicSharedMemorySize` (2× footprint > 48 KB).
+- **`dw1d_f32`** (deployed f32) and **`dw1d_smem_pipe_h2`** (deployed h2; cp.async
+  double-buffered, G=2 lines/block, prefetches line g+1 while computing g). One block owns
+  CB<=CT=32 channels x `DB = DBT*RX` positions of one folded line; the tile + its `K-1` halo is
+  staged into smem once, then K smem loads per output. Registers are O(RX) and constant in K, so
+  there is no spill cliff. Both are axis- and extent-generic. The pipe kernel needs
+  `__launch_bounds__(CT*(128/RX))` (else >128 regs at high K) and smem opt-in via
+  `cudaFuncAttributeMaxDynamicSharedMemorySize` (2x footprint > 48 KB).
+
+- **Removed, do not retry** (kept in `dw_1d_alt.cuh` for reference): register-only windows — the
+  `win[RX+K-1]` array grows with K and craters at K~50-60 (register pressure + local-memory
+  spills); smem + register sliding window — correct but zero gain, smem bandwidth was never the
+  limiter; `dw1d_smem_pipe_f32` — plain `dw1d_f32` ties or beats it everywhere.
 
 ## Layout & indexing
 
-The tensor is NHWC `x[N][H][W][C]` with `H=W=D`. A 1D depthwise pass convolves along ONE
-spatial axis (the *working axis*); every other dim is just "some line to process". The `dw1d_f32`
-kernel folds all non-working dims onto `grid.x` and processes `DB = DBT*RX` positions of the
-working axis per block, so ONE body serves any axis. Each element address is
+A pass convolves the *working axis*; every other dim is just "a line to process". All non-working
+dims fold onto `grid.x`:
 
-    addr = ((leadingIdx * D + workingIdx) * T + trailingIdx) * C + c
+    addr = ((leadingIdx * Dwork + workingIdx) * T + trailingIdx) * C + c
+    leadingIdx = blockIdx.x / T        trailingIdx = blockIdx.x % T
+    workingIdx = blockIdx.y * (DBT*RX) + local
+    c          = blockIdx.z * CB + threadIdx.x     // contiguous => coalesced
 
-with, from the block/thread indices,
+`Dw1dExtents` carries the four values a pass needs, built by
+`dw1d_extents(spatial, rank, axis, S, N)`:
 
-    leadingIdx  = blockIdx.x / T                   // dims BEFORE the working axis (folded)
-    trailingIdx = blockIdx.x % T                   // dims AFTER  the working axis (folded)
-    workingIdx  = blockIdx.y * (DBT*RX) + local    // position along the working axis
-    c           = blockIdx.z * CB + threadIdx.x    // channel (contiguous => coalesced)
+| pass | `dwork` | `dout` | `t` = extents AFTER the axis | `lines` |
+|---|---|---|---|---|
+| 2D W | W | (W-1)/S+1 | 1 | N*H |
+| 2D H | H | (H-1)/S+1 | W | N*W |
+| 3D Z | Z | (Z-1)/S+1 | H*W | N*H*W |
 
-`T` is the product of the spatial extents that come AFTER the working axis in memory order
-(the stride, in units of the working axis, between consecutive leading lines):
+`T` and `Dwork` are independent, which is exactly what lets a strided pass along one axis feed the
+next pass along another (after a strided W pass the tensor is `[N][H][W/S][C]`).
 
-| pass | working axis | T   | leadingIdx    | trailingIdx |
-|------|--------------|-----|---------------|-------------|
-| W    | W (last)     | 1   | folded (n,h)  | 0           |
-| H    | H            | D   | n             | w           |
+Only `T == 1` (the W pass) is compile-time, folded away by the `Axis` template; H/Z take `T` as a
+runtime argument. **It is an `int` deliberately**: as a `long long` nvcc cannot prove the divisor
+fits 32 bits, emits a full 64-bit `line / T` and `% T`, and the H pass loses up to **18%**
+(measured, K=111 D=256). The W pass is unaffected since its divide folds away.
 
-(For a 3D cubic domain `x[N][D][D][D][C]` the depth-axis pass would use `T = D*D`.)
+Entries `dispatch_smem_f32_ext` / `dispatch_smem_pipe_h2_ext` take `(spatial, rank, ..., s)` and
+build the extents themselves. The square-shaped entries (`dispatch_smem_f32`, `..._cwalk`) remain
+as wrappers because the generated slices and the PyTorch extension call them.
 
-Grid: `grid.x = N*D` = the folded non-working count `leading*T + trailing` (can exceed the
-65535 cap that limits `grid.y/z`); `grid.y = D/DB` = working-axis tiles; `grid.z = C/CB` =
-channel groups.
+## Stride
 
-Because `T` is a compile-time template constant, the index math is free:
-- `T = 1` (W-pass): `/1`, `%1`, `*1` fold away — the addressing is bit-identical to the old
-  W-only `rowbase = blockIdx.x*D` code, so unification costs nothing.
-- `T = D = 128` (H-pass): a power of two, so `/T` and `%T` become a shift and a mask.
+`Dout = (D-1)/S + 1`, matching PyTorch Conv1d with `pad = K/2`. Restricted to S in {1,2,3,4} to keep
+a small closed dispatch set. `RX = dw1d_rx_for_s(S)` halves to 4 for S>=3, since Dout shrinks
+faster than a fixed-RX tile count can compensate. Stride needs its **own** slice split, not just K:
+instantiating all four S in one TU made each slice ~5x slower to compile (2 min -> 11 min). S=1 is
+bit-identical to the unstrided kernel it replaced.
 
-The kernel is DRAM-bound (~89% of roofline), so this per-block index arithmetic is fully
-hidden. Only `dw1d_f32` is unified this way; the h2 (`dw1d_smem_h2`) and pipelined
-(`dw1d_smem_pipe_f32/h2`) kernels are still W-only (`rowbase = blockIdx.x*D`).
-
-## Profiling (ncu, needs `sudo /usr/local/cuda/bin/ncu ...`) — smem kernel @ K=111
+## Profiling (L4-era; ncu @K=111, needs `sudo /usr/local/cuda/bin/ncu ...`)
 
 - DRAM throughput **89.8%**; L1/TEX (smem) 68%; Compute(SM) 68%; achieved occupancy 98%.
 - DRAM bytes ≈ **constant** in K (~600 MB total; ideal in+out = 536 MB, ~11% overhead from
   weights/partial sectors).
 
-Conclusion: the kernel is **DRAM-bandwidth bound (~89% of roofline)**, not smem-bound. That
-is why the sliding-window variant gave nothing. The mild decline at high K is imperfect
-load/compute overlap: the bulk-load → sync → bulk-compute structure serializes DRAM and
-compute per block, and with only 3 blocks/SM the growing compute phase (∝K) de-saturates DRAM.
+So the kernel is **DRAM-bandwidth bound**, not smem-bound — which is why the sliding-window
+variant gave nothing. The mild high-K decline is imperfect overlap: bulk-load -> sync ->
+bulk-compute serializes DRAM and compute per block, and with only 3 blocks/SM the growing compute
+phase (∝K) de-saturates DRAM.
 
-## Pipeline result — crossover at K≈113
+## Pipeline crossover at K≈113 (L4-era, GB/s)
 
 | K | smem_f32 GB/s | pipe_f32 GB/s |
 |-----|------|------|
@@ -104,10 +106,8 @@ it to 1 block/SM *and* the 128-reg cap forces spills (ptxas: pipe_f32 K=127 = 12
 
 Net: **pipeline for K≤~111, plain smem for K≥115.** Both kept in the harness.
 
-## Note on the goal
+## On the original goal
 
-With D=128, K≤D is the only meaningful range (a kernel wider than the row is degenerate).
-The compute-bound crossover needs K≈200 (AI past the ~100 ridge), which is unreachable here —
-compute is still only 68% at K=127. So the op is fundamentally memory-bound for all valid K;
-"flat scaling until compute-bound" is achieved on the flat side (~89% roofline) but never
-crosses into compute-bound. No further tuning pursued.
+"Flat scaling in K until compute-bound" is achieved on the flat side (~89% roofline on L4) but
+never crosses over: the crossover needs K≈200 (AI past the ~100 ridge), while K≤D and compute is
+still only 68% at K=127. The op is memory-bound for every valid K.

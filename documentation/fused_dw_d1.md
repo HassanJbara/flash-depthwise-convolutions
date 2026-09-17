@@ -1,54 +1,74 @@
-# Separable depthwise W→H (`fused_dw_d1.cuh`) — design & findings
+# Separable depthwise W→H (`fused_dw_1d.cuh`) — design & findings
 
-Target: NVIDIA L4 (Ada, sm_89). Op: separable depthwise conv on NHWC `x[N][D][D][C]`
-(N=64, C=64, D=128) — a 1D depthwise along W then an independent 1D depthwise along H
-(`w_w[K][C]`, `w_h[K][C]`), zero-padded. Goal: do both passes at ~ideal traffic (read input
-once, write output once = 2× data) while scaling gracefully to large K (up to K=D).
+Op: a 1D depthwise along W then an independent one along H on NHWC, with per-axis stride:
+`out = conv_H(conv_W(x, w_w, s_w), w_h, s_h)`. Goal: both passes at ~ideal traffic (read input
+once, write output once = 2× data) while scaling gracefully to K=D.
 
-Build: `nvcc -arch=sm_89 -O3 --use_fast_math -I. -DNVAL=64 main_fused.cu -o /tmp/fusedbench64`
-Run: `/tmp/fusedbench64 [K iters warmup]` (no args = K sweep 3..127). Always use `-DNVAL=64`
-(the N=8 intermediate fits L2 and reports impossible >roofline GB/s — a caching artifact).
+> **Recorded on an L4 (300 GB/s, 48 MB L2); the current box is an L40S (864 GB/s, 96 MB L2).**
+> The SB tuning below is a direct function of L2 size and is therefore stale — SB=16 (64 MB) no
+> longer exceeds L2. Re-measure before trusting the SB defaults.
 
-Baseline: the naive two-pass (two separate kernels through a DRAM intermediate) moves **4×**
+Baseline: the naive two-pass (two kernels through a DRAM intermediate) moves **4×**
 data — read input, write mid, read mid, write output — and is flat at ~108 GB/s logical
 (`2·N·C·D²` bytes / time), i.e. ~217 GB/s actual, for all K.
 
-## Fused single kernel (removed)
+## Fused single kernel (removed, do not retry)
 
-A single kernel that marched down H holding K W-conv intermediate rows in a smem **ring
-buffer** (slot = `h % K`), so the intermediate never touched DRAM. Height-segmented (a block
-owns SH output rows; `grid.x = N·(D/SH)`) to keep occupancy up.
-
-It **worked but only for small K, and could not scale** — removed. Why, fundamentally: the
-ring is `O(K·TW)` smem (TW = width tile). To hold occupancy at large K, smem forces `TW ~ B/K`,
-so the width halo re-read grows as `1 + K²/B` — **quadratic**. Measured (N=64):
-
-| K | 3 | 11 | 15 | 19 | 23 |
-|------|------|------|------|------|------|
-| fused / 2pass | 1.95× | 1.21× | 1.04× | 0.83× | 0.71× |
-
-Crossover ~K=16; hard smem ceiling K≤23 at TW=32 (`(K·TW+TW+K−1)·CB·4 ≤ 99 KB` opt-in). half2
-does **not** move the wall (at CB=32 for coalescing, per-block smem in elements is unchanged;
-half2 only halves *bytes* for fp16 data). A single-kernel serial two-pass is the same thing —
-the intermediate must live in smem (this wall) or in L2/global (= the two-pass below).
+A single kernel marching down H holding K W-conv intermediate rows in a smem **ring buffer**
+(slot = `h % K`), so the intermediate never touched DRAM. It worked only for small K and could
+not scale: the ring is `O(K·TW)` smem (TW = width tile), so holding occupancy forces `TW ~ B/K`
+and the width halo re-read grows as `1 + K²/B` — **quadratic**. Measured fused/2pass (N=64):
+1.95× @K=3, 1.04× @K=15, 0.71× @K=23; crossover ~K=16, hard smem ceiling K≤23 at TW=32. half2
+does **not** move the wall (at CB=32 for coalescing the per-block smem in *elements* is
+unchanged). A single-kernel serial two-pass is the same thing — the intermediate must live in
+smem (this wall) or in L2/global (= the two-pass below).
 
 ## Scalable answer: L2-resident slab two-pass
 
-Keep the two separate K=D-scaling single-axis kernels (`dw1d_dw_f32_w/h`, `O(D)` smem, flat in
-K), but process images in **slabs of SB**, reusing one small `dmid` region so the W-pass output
-stays **L2-resident** for the immediately following H-pass. The intermediate never round-trips
-DRAM → ~2× traffic (like ideal fusion), at all K. It is a launch strategy over the existing
-dispatchers (offset pointers), correct by construction (output == whole-batch two-pass).
+Keep the two flat-in-K single-axis kernels (`dw1d_f32` / `dw1d_smem_pipe_h2`, `O(D)` smem) and
+process the batch in **slabs of SB planes**, reusing one small `mid` so the W-pass output stays
+**L2-resident** for the immediately following H-pass and never round-trips DRAM → ~2× traffic at
+all K. It is a launch strategy over the existing dispatchers, correct by construction.
+
+`dw1d_fused_slab` holds the loop **once**, parameterized on how a single-axis pass is launched
+(`pass(spatial2, axis, stride, nb, src, wts, dst)`), so the deployed slice-router path and the
+single-TU harness drive identical code. Z folds into the batch (`Neff = N*Z`) — only W and H are
+convolved — which keeps chunking at one-plane granularity.
+
+Per-axis stride makes the three planes different sizes, which is why the loop cannot reuse one
+`imgsz`:
+
+    in  = H * W    * C
+    mid = H * Wout * C        Wout = (W-1)/s_w + 1
+    out = Hout * Wout * C     Hout = (H-1)/s_h + 1
+
+## Entry points
+
+| entry | shape | stride | needs slices |
+|---|---|---|---|
+| `dispatch_fused_wh` / `_h2` (+ `_adaptive`) | square | 1 | yes |
+| `dispatch_fused_wh_ext` / `_h2_ext` | any | per-axis | no (header-only) |
+
+The deployed `_mt` path is square-only because the slice routers are, and the H pass of a strided
+fused op reads a **non-square** intermediate `[N][H][W/s_w][C]`. Wiring production to per-axis
+stride therefore needs an `_ext` slice family in `gen_slices.py`.
+
+Harness (single TU, ~9 s): `nvcc -arch=sm_89 -O3 --use_fast_math -I. -DNVAL=8 -DKVAL=9 -DCVAL=64
+csrc/main_fused_rect.cu -o /tmp/fusedrect`, run
+`/tmp/fusedrect <check|chain|bench> H W Z s_w s_h iters warmup`. `chain` asserts the slab loop is
+bit-identical to two standalone strided calls. (`csrc/main_fused.cu` is the older sliced bench and
+must be linked against `slices/*.cu`; it is not a single-TU build.)
 
 SB tuning (per-image intermediate = 4 MB; L4 L2 = 48 MB): **SB=2 (8 MB) optimal**. SB=16
-(64 MB > L2) spills → collapses to ~1.0× (== whole-batch), proving the mechanism.
+(64 MB > L2) spills → collapses to ~1.0× (== whole-batch), proving the mechanism. Per-D defaults
+are 32 for D≤32, 8 for D≤64, else 2 (h2: 32/16/4/2). **These key on `d` and assume a 48 MB L2;
+under stride the resident set is the smaller `mid` plane, so they should be re-derived from
+mid-plane bytes on the L40S.**
 
-**Pipelined slab** (`dw1d_dw_pipe_f32_w/h`): same slab loop, but W and H use cp.async
-double-buffered kernels (prefetch line g+1 while computing g — the best large-K scaling in the
-single-axis benchmark). The new `dw1d_dw_pipe_f32_h` convolves along H with a full-height
-column per block (assumes `DBF·RX == D`, i.e. D=128).
+**Pipelined slab**: same slab loop, but both passes use the cp.async double-buffered kernels
+(prefetch line g+1 while computing g — the best large-K scaling in the single-axis benchmark).
 
-Results (N=64, SB=2, speedup vs the 4×-traffic two-pass; GB/s logical):
+Results (L4-era, N=64, SB=2, speedup vs the 4×-traffic two-pass; GB/s logical):
 
 | K | plain slab | pipe-slab |
 |-----|------|------|
@@ -73,3 +93,13 @@ share of runtime.
 - **Best-of envelope**: pipe-slab for K≤111, plain slab for K≥113.
 - Single-kernel fusion is a small-K-only technique (wins ≲K16, ceiling 23) — the `O(K·TW)`
   smem wall is architectural, so it was removed in favor of the slab approach.
+
+## Per-axis stride (L40S, N=8, C=64, K=9, D=256, f32, `dispatch_fused_wh_ext`)
+
+| s_w,s_h | 1,1 | 2,1 | 1,2 | 2,2 | 4,4 |
+|---|---|---|---|---|---|
+| ms | 0.481 | 0.353 | 0.388 | 0.312 | 0.271 |
+| GB/s | 558 | 570 | 519 | 538 | 525 |
+
+Wall time falls with stride while GB/s stays flat ⇒ still bandwidth-bound, and the stride saving
+is real work reduction rather than a cache effect.

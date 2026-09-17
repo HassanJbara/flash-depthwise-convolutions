@@ -1,22 +1,32 @@
 # 1D depthwise conv BACKWARD (`dw_1d_back.cuh`) — design & findings
 
-Target: NVIDIA L4 (Ada, sm_89). Backward of the 1D depthwise conv along W on NHWC
-`x/v[N][D][D][C]` (N=64, C=64, D=128), weights `w[K][C]`, zero-padded, odd K in [3,127].
-`v = dL/dout` is the upstream gradient; we produce `dW[K][C]` and `dX[N][D][D][C]`.
+Backward of the 1D depthwise conv on NHWC `x/v[N][D][D][C]`, weights `w[K][C]`, zero-padded, odd K
+in [3,127], stride S in {1,2,3,4}. `v = dL/dout` is the upstream gradient; we produce `dW[K][C]`
+and `dX[N][D][D][C]`. Axis-generic (W/H/Z) via the same `Dw1dAxis` template as the forward.
+
+> **Scope:** unlike the forward, the backward is still **square-only** — its dispatchers derive
+> the line count and trailing extent from one `D`. A composed strided stack produces non-square
+> intermediates, so backward needs the same `Dw1dExtents` treatment before such a stack can train.
+
+> Recorded on an L4 (300 GB/s, 48 MB L2); the current box is an L40S (864 GB/s, 96 MB L2), so the
+> absolute GB/s and the L2-artifact warnings below have not been re-measured there.
 
 Build: `nvcc -arch=sm_89 -O3 --use_fast_math -DNVAL=64 main_back.cu -o /tmp/dwback64`
 Run: `/tmp/dwback64 [K iters warmup]` (no args = K sweep 3..127). Use `-DNVAL=64` for honest
-DRAM numbers (smaller N fits the 48 MB L2 and reports >roofline GB/s — a caching artifact).
+DRAM numbers (smaller N fits L2 and reports >roofline GB/s — a caching artifact).
 
 ## Math (r = K/2, odd K)
 
 $$dW[k,c] = \sum_{n,\text{row},\text{col}} v[n,\text{row},\text{col},c]\cdot x[n,\text{row},\text{col}+k-r,c]$$
 $$dX[n,\text{row},\text{col}',c] = \sum_{k} v[n,\text{row},\text{col}'-k+r,c]\cdot w[k,c]$$
 
-- **`dX` is the forward conv of `v` with the weights reversed.** Sub $j=K-1-k$:
-  $dX[\text{col}'] = \sum_j v[\text{col}'+j-r]\cdot w[K-1-j]$ — identical offsets, bounds and
-  zero-padding as the forward pass. So `dX` **reuses the tuned forward kernel verbatim**
-  (feed it `v` and a reversed weight buffer); it is output-stationary and needs no atomics.
+- **`dX` is gathered directly from `v` and `w`** by a dedicated kernel (`dw1d_dX_f32` / `dw1d_dX_h2`):
+  every `(opos,kx)` tap maps to exactly one input position, so there is **no reversed-weight copy
+  and no reuse of the forward kernel**. It is output-stationary and needs no atomics. (The older
+  "forward conv of `v` with reversed `w`" formulation — sub $j=K-1-k$ gives identical offsets and
+  padding — is why the reuse worked, but it cost a weight-reversal pass; `main_back.cu` still
+  benchmarks it for comparison.) Under stride S>1 the gather adds a divisibility test: input
+  position `ipos` only receives taps with `(ipos + r) % S == kx % S`.
 - **`dW` is a reduction over the whole `(n,row,col)` domain into a tiny `[K,C]`.** Each block
   owns only a slice of that domain, so it forms a **partial** `dW` → split-K: accumulate a
   per-block `[K][CB]` partial in smem, then one `atomicAdd` per `(k,ch)` into global `dW`.
@@ -31,8 +41,9 @@ Block folds `(n,row)` onto `grid.x`, owns CB=32 channels × DB=DBF·RX=128 cols;
   (shared by both grads) → **3× data traffic**. Stages a `v` halo (dX + dW center) + an `x`
   halo (dW) + a `[K][CB]` partial. `dX` is output-stationary; `dW` does one smem
   `atomicAdd(dwp[k][ch])` per thread per k, flushed to global at the end.
-- **separate** (large K) = forward kernel on reversed `w` for `dX` **+** a standalone `dW`
+- **separate** (large K) = dedicated `dX` gather **+** a standalone `dW`
   kernel → `v` loaded twice (**4× traffic**), but each half is lighter:
+  - **`dw1d_dX_f32`**: output-stationary gather from a `v` window, no atomics.
   - **`dw1d_dW_f32`** (atomic, reference): `v`-center + `x`-halo, `[K][CB]` smem partial, atomic.
   - **`dw1d_dW_f32_r`** (**the winner**): register-tiles the `x` sub-window. See below.
 
@@ -85,8 +96,8 @@ accuracy. The right lever was cutting smem traffic — done via register-tiling.
 | 127 | 15.96 (50) | **11.01** (97) | sep | 1.45× |
 
 `dW`-only, register-tiled vs atomic (GB/s, 2× traffic): K31 208/194, K63 163/146, K95 126/96,
-K127 95/79 (1.05×→1.3×→1.2×). `dX` (forward, reversed `w`) is already DRAM-bound (~194 GB/s
-@K95) and optimal. All paths verified against a CPU reference (relW ~3e-5, relX ~1e-7).
+K127 95/79 (1.05×→1.3×→1.2×). `dX` is already DRAM-bound (~194 GB/s @K95) and optimal.
+All paths verified against a CPU reference (relW ~3e-5, relX ~1e-7).
 
 ## Dead ends (measured, removed)
 
@@ -101,7 +112,7 @@ K127 95/79 (1.05×→1.3×→1.2×). `dX` (forward, reversed `w`) is already DRA
 
 ## Recommendation
 
-Ship **fused for K ≤ 35** and **separate (forward `dX` + register-tiled `dW`) for K ≥ 39**.
+Ship **fused for K ≤ 35** and **separate (dedicated `dX` gather + register-tiled `dW`) for K ≥ 39**.
 `dX` is optimal; `dW` is smem-pipe/latency-bound with ~2× roofline headroom that only a
 lower-smem-traffic reformulation (e.g. warp-shuffle reduction) could reclaim — not tensor
 cores, not cp.async. Left here as the point of diminishing returns.
@@ -115,7 +126,7 @@ harness `main_back_h2.cu`:
 
 Build: `nvcc -arch=sm_89 -O3 --use_fast_math -DNVAL=64 main_back_h2.cu -o /tmp/dwbackh2_64`
 Run: `/tmp/dwbackh2_64 [K iters warmup]` (no args = K sweep). `-DNVAL=64` mandatory (at N=8 the
-fp16 working set fits the 48 MB L2 and reports impossible >roofline GB/s).
+fp16 working set fits L2 and reports impossible >roofline GB/s).
 
 ## Design (mirrors the f32 trio)
 
@@ -126,9 +137,8 @@ fp16 working set fits the 48 MB L2 and reports impossible >roofline GB/s).
 - **`dW` reduces into an fp32 scratch** `dW[K][C]` (split-K, as f32), down-converted to `half` at
   the very end by `dw1d_cast_f32_to_h`. `dX` is exact in `half`.
 - **Kernels:** `dw1d_fused_back_h2` (dX+dW, small K), `dw1d_dW_h2` (atomic, reference),
-  `dw1d_dW_h2_r` (register-tiled, **the winner**); combined entry `dispatch_back_h2`. Separate-path
-  `dX` reuses the tuned **forward `half2` cp.async pipe** (`dispatch_smem_pipe_h2_cd` on `v` +
-  reversed `w`). `CBH = 32` half2-channels covers all 64 real channels (`grid.z = (C/2)/CBH = 1`).
+  `dw1d_dW_h2_r` (register-tiled, **the winner**), `dw1d_dX_h2` (dedicated gather); combined entry
+  `dispatch_back_h2`. `CBH = 32` half2-channels covers all 64 real channels (`grid.z = (C/2)/CBH = 1`).
 
 ## Why the `half2` `dW` needs *different* tuning than f32
 
@@ -177,7 +187,7 @@ separate = 4-tensor):
 2.90/3.87 (1.33×), K95 4.01/5.25 (1.31×), K127 5.56/6.62 (1.19×) — rtile wins for K ≥ 35 and ties
 at small K (handled by the fused path anyway). **Cumulative `dW` speedup** (naive `float2`/KC16 →
 tuned SoA): K63 4.60 → 2.90 (**1.59×**), K95 6.03 → 4.01 (**1.50×**), K127 8.28 → 5.56 (**1.49×**).
-`dX` (forward pipe on reversed `w`) is already DRAM-bound and unchanged. All paths verified vs the
+`dX` is already DRAM-bound and unchanged. All paths verified vs the
 CPU reference: `relW ~4e-5`, `relX ~3–4e-4`, end-to-end `half` `dW` `relW ~3–4e-4`.
 
 ## Dead end (measured, removed)
@@ -189,7 +199,7 @@ CPU reference: `relW ~4e-5`, `relX ~3–4e-4`, end-to-end `half` `dW` `relW ~3�
 
 ## Recommendation
 
-Ship **fused for K ≤ 31** and **separate (forward pipe `dX` + register-tiled SoA `dW`) for
+Ship **fused for K ≤ 31** and **separate (dedicated `dX` gather + register-tiled SoA `dW`) for
 K ≥ 33**. The `half2` `dW` is now ~SM-throughput-bound (SM 68 % / DRAM 37 %); the remaining
 headroom lives in the **16-way cross-col-tile smem-atomic reduction** — reclaiming it needs a
 warp-shuffle / different-tiling reformulation, with diminishing returns from here.
