@@ -1,8 +1,22 @@
 import torch
 
-from .ops import dw_1d, dw_1d_fused, dw_1d_fused_half, dw_1d_half_pipe
+from .ops import (
+    dw_1d,
+    dw_1d_fused,
+    dw_1d_fused_half,
+    dw_1d_half_pipe,
+    dw_1d_transposed,
+    dw_1d_transposed_half,
+)
 
-__all__ = ["dw_1d", "dw_1d_fused", "dw_1d_fused_half", "dw_1d_half_pipe"]
+__all__ = [
+    "dw_1d",
+    "dw_1d_fused",
+    "dw_1d_fused_half",
+    "dw_1d_half_pipe",
+    "dw_1d_transposed",
+    "dw_1d_transposed_half",
+]
 __version__ = "0.1.0"
 
 _SENTINEL = "_flash_depthwise_registrations_done"
@@ -26,6 +40,19 @@ def _dw1d_fused_out_shape(x, use_3d, stride_w, stride_h):
     shape = list(x.shape)
     shape[rank] = (shape[rank] - 1) // stride_w + 1
     shape[rank - 1] = (shape[rank - 1] - 1) // stride_h + 1
+    return shape
+
+
+def _dw1d_working_dim(axis, use_3d):
+    return (3 - axis) if use_3d else (2 - axis)
+
+
+def _dw1d_transposed_out_shape(x, axis, use_3d, stride, output_padding):
+    # Inverse of _dw1d_out_shape. (D-1)//stride+1 is not injective, so the caller picks
+    # among the `stride` valid extents via output_padding (see csrc/dw_1d_ext.cu).
+    working_dim = _dw1d_working_dim(axis, use_3d)
+    shape = list(x.shape)
+    shape[working_dim] = (shape[working_dim] - 1) * stride + 1 + output_padding
     return shape
 
 
@@ -158,6 +185,70 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         ctx.stride_h = stride_h
         ctx.save_for_backward(x, w_w, w_h)
 
+    @torch.library.register_fake("flash_depthwise::dw_1d_transposed")
+    def _(x, w, axis, use_3d, stride=1, output_padding=0):
+        torch._check(x.dtype == torch.float)
+        torch._check(w.dtype == torch.float)
+        torch._check(x.device == w.device)
+        torch._check(axis in (0, 1, 2))
+        torch._check(0 <= output_padding < stride)
+        return x.new_empty(
+            _dw1d_transposed_out_shape(x, axis, use_3d, stride, output_padding)
+        )
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_transposed_half")
+    def _(x, w, axis, use_3d, stride=1, output_padding=0):
+        torch._check(x.dtype == torch.float16)
+        torch._check(w.dtype == torch.float16)
+        torch._check(x.device == w.device)
+        torch._check(axis in (0, 1, 2))
+        torch._check(0 <= output_padding < stride)
+        return x.new_empty(
+            _dw1d_transposed_out_shape(x, axis, use_3d, stride, output_padding)
+        )
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_transposed_back")
+    def _(grad, x, w, axis, use_3d, stride=1):
+        torch._check(grad.dtype == torch.float)
+        torch._check(x.dtype == torch.float)
+        torch._check(w.dtype == torch.float)
+        torch._check(grad.device == x.device)
+        torch._check(x.device == w.device)
+        torch._check(axis in (0, 1, 2))
+        return torch.empty_like(x), torch.empty_like(w)
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_transposed_back_half")
+    def _(grad, x, w, axis, use_3d, stride=1):
+        torch._check(grad.dtype == torch.float16)
+        torch._check(x.dtype == torch.float16)
+        torch._check(w.dtype == torch.float16)
+        torch._check(grad.device == x.device)
+        torch._check(x.device == w.device)
+        torch._check(axis in (0, 1, 2))
+        return torch.empty_like(x), torch.empty_like(w)
+
+    def _backward_transposed(ctx, grad):
+        x, w = ctx.saved_tensors
+        grad_x, grad_w = torch.ops.flash_depthwise.dw_1d_transposed_back(
+            grad, x, w, ctx.axis, ctx.use_3d, ctx.stride
+        )
+        # inputs are (x, w, axis, use_3d, stride, output_padding) -> six grads.
+        return grad_x, grad_w, None, None, None, None
+
+    def _backward_transposed_half(ctx, grad):
+        x, w = ctx.saved_tensors
+        grad_x, grad_w = torch.ops.flash_depthwise.dw_1d_transposed_back_half(
+            grad, x, w, ctx.axis, ctx.use_3d, ctx.stride
+        )
+        return grad_x, grad_w, None, None, None, None
+
+    def _setup_context_transposed(ctx, inputs, output):
+        x, w, axis, use_3d, stride, output_padding = inputs
+        ctx.axis = axis
+        ctx.use_3d = use_3d
+        ctx.stride = stride
+        ctx.save_for_backward(x, w)
+
     torch.library.register_autograd(
         "flash_depthwise::dw_1d", _backward_f32, setup_context=_setup_context
     )
@@ -173,5 +264,15 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         "flash_depthwise::dw_1d_fused_half",
         _backward_fused_half,
         setup_context=_setup_context_fused,
+    )
+    torch.library.register_autograd(
+        "flash_depthwise::dw_1d_transposed",
+        _backward_transposed,
+        setup_context=_setup_context_transposed,
+    )
+    torch.library.register_autograd(
+        "flash_depthwise::dw_1d_transposed_half",
+        _backward_transposed_half,
+        setup_context=_setup_context_transposed,
     )
     setattr(torch.ops.flash_depthwise, _SENTINEL, True)

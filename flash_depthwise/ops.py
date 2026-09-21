@@ -52,3 +52,35 @@ def dw_1d_fused_half(
     return torch.ops.flash_depthwise.dw_1d_fused_half(
         x, w_w, w_h, use_3d, stride_w, stride_h
     )
+
+
+def dw_1d_transposed(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    axis: Literal[0, 1, 2] = 0,
+    use_3d: bool = False,
+    stride: int = 1,
+    output_padding: int = 0,
+) -> torch.Tensor:
+    """Transposed (upsampling) 1D depthwise conv along one spatial axis.
+
+    Working-axis extent goes D -> (D - 1) * stride + 1 + output_padding, matching
+    F.conv_transpose*d with padding = K // 2 for odd K. output_padding must be in
+    [0, stride): it selects among the `stride` extents that all decimate back to D.
+    """
+    return torch.ops.flash_depthwise.dw_1d_transposed(
+        x, w, axis, use_3d, stride, output_padding
+    )
+
+
+def dw_1d_transposed_half(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    axis: Literal[0, 1, 2] = 0,
+    use_3d: bool = False,
+    stride: int = 1,
+    output_padding: int = 0,
+) -> torch.Tensor:
+    return torch.ops.flash_depthwise.dw_1d_transposed_half(
+        x, w, axis, use_3d, stride, output_padding
+    )

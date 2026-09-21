@@ -8,7 +8,6 @@ extent floor((D-1)/S)+1) matches F.conv2d with padding=K//2 exactly for odd K, s
 comparison is exact rather than approximate.
 """
 
-import itertools
 import math
 
 import pytest
@@ -16,7 +15,13 @@ import torch
 import torch.nn.functional as F
 
 from flash_depthwise.modules import DepthwiseConv1d
-from flash_depthwise.ops import dw_1d, dw_1d_fused, dw_1d_fused_half, dw_1d_half_pipe
+from flash_depthwise.ops import (
+    dw_1d,
+    dw_1d_fused,
+    dw_1d_half_pipe,
+    dw_1d_transposed,
+    dw_1d_transposed_half,
+)
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
@@ -36,6 +41,40 @@ def ref_dw1d(x_nhwc, w_kc, axis, stride):
     else:  # axis == 1 -> H
         weight = wt.reshape(c, 1, k, 1)
         out = F.conv2d(x, weight, stride=(stride, 1), padding=(k // 2, 0), groups=c)
+    return out.permute(0, 2, 3, 1).contiguous()
+
+
+def ref_dw1d_transposed(x_nhwc, w_kc, axis, stride, output_padding=0):
+    """Reference transposed 1D depthwise.
+
+    Our transposed op is the gradient of our forward conv w.r.t. its input, and
+    F.conv_transpose2d is defined as exactly that for the SAME weight -- so no weight
+    flip is involved and the comparison is exact for odd K.
+    """
+    c = x_nhwc.shape[3]
+    k = w_kc.shape[0]
+    x = x_nhwc.permute(0, 3, 1, 2).contiguous()  # NCHW
+    wt = w_kc.t().contiguous()  # (C, K)
+    if axis == 0:  # W
+        weight = wt.reshape(c, 1, 1, k)
+        out = F.conv_transpose2d(
+            x,
+            weight,
+            stride=(1, stride),
+            padding=(0, k // 2),
+            output_padding=(0, output_padding),
+            groups=c,
+        )
+    else:  # H
+        weight = wt.reshape(c, 1, k, 1)
+        out = F.conv_transpose2d(
+            x,
+            weight,
+            stride=(stride, 1),
+            padding=(k // 2, 0),
+            output_padding=(output_padding, 0),
+            groups=c,
+        )
     return out.permute(0, 2, 3, 1).contiguous()
 
 
@@ -198,3 +237,121 @@ def test_composed_strided_stack_shape():
     assert y.shape == (n, 64, 32, c)
     y = dw_1d(y, wt, 1, False, 2)  # H: 64 -> 32
     assert y.shape == (n, 32, 32, c)
+
+
+# ---- transposed / upsampling op ------------------------------------------------------
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("stride", [1, 2, 3])
+def test_transposed_matches_conv_transpose(shape, axis, stride):
+    n, h, w = shape
+    c, k = 64, 9
+    x = rand_nhwc(n, h, w, c)
+    wt = torch.randn(k, c, device=DEV)
+    for output_padding in range(stride):
+        got = dw_1d_transposed(x, wt, axis, False, stride, output_padding)
+        exp = ref_dw1d_transposed(x, wt, axis, stride, output_padding)
+        assert got.shape == exp.shape, f"{got.shape} vs {exp.shape}"
+        assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4), (
+            output_padding,
+            (got - exp).abs().max(),
+        )
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("stride", [1, 2, 3, 4])
+def test_transposed_shape(axis, stride):
+    n, h, w, c, k = 2, 40, 72, 64, 9
+    x = rand_nhwc(n, h, w, c)
+    wt = torch.randn(k, c, device=DEV)
+    working_dim = 2 - axis
+    for output_padding in range(stride):
+        out = dw_1d_transposed(x, wt, axis, False, stride, output_padding)
+        expect = list(x.shape)
+        expect[working_dim] = (expect[working_dim] - 1) * stride + 1 + output_padding
+        assert list(out.shape) == expect
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("stride", [1, 2])
+def test_transposed_half(axis, stride):
+    n, h, w, c, k = 2, 64, 32, 64, 9
+    x = rand_nhwc(n, h, w, c, torch.float16)
+    wt = torch.randn(k, c, device=DEV, dtype=torch.float16)
+    got = dw_1d_transposed_half(x, wt, axis, False, stride).float()
+    exp = ref_dw1d_transposed(x.float(), wt.float(), axis, stride)
+    assert got.shape == exp.shape
+    assert (got - exp).abs().max() / exp.abs().max() < 5e-2
+
+
+@pytest.mark.parametrize("shape", [(2, 64, 32), (2, 40, 72)])
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("stride", [1, 2, 3])
+def test_transposed_backward(shape, axis, stride):
+    """grad_x (plain forward conv) and grad_w against autograd through the reference."""
+    n, h, w = shape
+    c, k = 64, 9
+    x = rand_nhwc(n, h, w, c)
+    wt = torch.randn(k, c, device=DEV)
+    output_padding = stride - 1
+
+    xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    out_a = dw_1d_transposed(xa, wa, axis, False, stride, output_padding)
+    # A random upstream grad, not ones: a constant grad hides sign/offset errors in dW.
+    g = torch.randn_like(out_a)
+    (out_a * g).sum().backward()
+
+    xb, wb = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    out_b = ref_dw1d_transposed(xb, wb, axis, stride, output_padding)
+    (out_b * g).sum().backward()
+
+    assert torch.allclose(xa.grad, xb.grad, rtol=1e-3, atol=1e-3), (
+        (xa.grad - xb.grad).abs().max()
+    )
+    # dW is a cross-block atomic reduction -> non-deterministic, compare relatively.
+    assert (wa.grad - wb.grad).abs().max() / wb.grad.abs().max() < 1e-3
+
+
+@pytest.mark.parametrize("stride", [2, 3, 4])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_transposed_inverts_strided_forward_shape(stride, axis):
+    """A strided pass then a transposed pass restores the original extent.
+
+    (D-1)//s+1 is not injective, so recovering D needs the right output_padding; every
+    value in [0, stride) is reachable and exactly one restores D.
+    """
+    n, h, w, c, k = 2, 40, 72, 64, 9
+    x = rand_nhwc(n, h, w, c)
+    wt = torch.randn(k, c, device=DEV)
+    working_dim = 2 - axis
+    d = x.shape[working_dim]
+
+    down = dw_1d(x, wt, axis, False, stride)
+    d_small = down.shape[working_dim]
+    output_padding = d - ((d_small - 1) * stride + 1)
+    assert 0 <= output_padding < stride
+
+    up = dw_1d_transposed(down, wt, axis, False, stride, output_padding)
+    assert up.shape == x.shape
+
+
+def test_transposed_rejects_output_padding_ge_stride():
+    n, h, w, c, k = 2, 32, 32, 64, 9
+    x = rand_nhwc(n, h, w, c)
+    wt = torch.randn(k, c, device=DEV)
+    with pytest.raises(Exception):
+        dw_1d_transposed(x, wt, 0, False, 2, 2)
+
+
+def test_transposed_3d_noncubic():
+    n, z, h, w, c, k = 2, 16, 32, 8, 64, 9
+    x = torch.randn(n, z, h, w, c, device=DEV)
+    wt = torch.randn(k, c, device=DEV)
+    for axis, dim in ((0, 3), (1, 2), (2, 1)):
+        for stride in (1, 2):
+            out = dw_1d_transposed(x, wt, axis, True, stride)
+            expect = list(x.shape)
+            expect[dim] = (expect[dim] - 1) * stride + 1
+            assert list(out.shape) == expect, (axis, stride, out.shape, expect)
