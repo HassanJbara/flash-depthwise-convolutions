@@ -2,7 +2,6 @@ import math
 from typing import Literal
 
 import torch
-import torch.nn.functional as F
 
 from .ops import dw_1d, dw_1d_fused, dw_1d_fused_half, dw_1d_half_pipe
 
@@ -15,36 +14,6 @@ _FUSED_FORWARD_FUNCS = {
     torch.float32: dw_1d_fused,
     torch.float16: dw_1d_fused_half,
 }
-
-
-def _binomial_blur_taps(blur_size: int, *, dtype: torch.dtype, device: torch.device):
-    if blur_size <= 0:
-        return torch.empty(0, device=device, dtype=dtype)
-    if blur_size % 2 == 0:
-        raise ValueError("anti-alias blur size must be odd")
-    coeffs = torch.tensor(
-        [math.comb(blur_size - 1, i) for i in range(blur_size)],
-        device=device,
-        dtype=dtype,
-    )
-    return coeffs / coeffs.sum()
-
-
-def _apply_antialias(w: torch.Tensor, antialias: int | bool) -> torch.Tensor:
-    if not antialias:
-        return w
-    blur_size = int(antialias)
-    if blur_size <= 0:
-        return w
-    if blur_size % 2 == 0:
-        raise ValueError("anti-alias blur size must be odd")
-    taps = _binomial_blur_taps(blur_size, dtype=w.dtype, device=w.device)
-    channels = w.shape[1]
-    padded = w.t().unsqueeze(0)  # [1, C, K]
-    filt = taps.view(1, 1, -1).expand(channels, 1, -1)  # [C, 1, Kb]
-    # full conv (pad Kb-1) so the effective support grows to K + Kb - 1
-    out = F.conv1d(padded, filt, groups=channels, padding=blur_size - 1)
-    return out.squeeze(0).t().contiguous()
 
 
 class DepthwiseConv1d(torch.nn.Module):
@@ -75,6 +44,17 @@ class DepthwiseConv1d(torch.nn.Module):
         self.fused = fused
         self.pw = pw
         self.antialias = int(antialias) if antialias else 0
+        self.kernel_size = kernel_size
+        if self.antialias:
+            # Precomputed once: folds blur-tap construction + per-channel conv into a single
+            # matmul shared across channels, done once instead of every forward call.
+            self.register_buffer(
+                "_antialias_matrix",
+                self._binomial_blur_matrix(dtype=torch.float32),
+                persistent=False,
+            )
+        else:
+            self._antialias_matrix = None
         # Fused runs W then H, so stride may be given per axis as (stride_w, stride_h).
         if fused:
             sw, sh = (stride, stride) if isinstance(stride, int) else tuple(stride)
@@ -88,6 +68,31 @@ class DepthwiseConv1d(torch.nn.Module):
         elif c_out != c_in:
             raise ValueError("out_channels requires a pointwise (pw='pre' or 'post')")
         torch.nn.init.kaiming_uniform_(self.weight)
+
+    def _binomial_blur_matrix(self, *, dtype: torch.dtype) -> torch.Tensor:
+        """(K+Kb-1, K) banded Toeplitz matrix s.t. `matrix @ w` == the full 1D conv of `w`
+        (per-channel) with the binomial blur taps. Same op as F.conv1d(groups=C), expressed as
+        one matmul shared across all channels instead of a per-channel grouped conv."""
+        if self.antialias % 2 == 0:
+            raise ValueError("anti-alias blur size must be odd")
+        coeffs = torch.tensor(
+            [math.comb(self.antialias - 1, i) for i in range(self.antialias)],
+            dtype=dtype,
+        )
+        coeffs = coeffs / coeffs.sum()
+        k_eff = self.kernel_size + self.antialias - 1
+        matrix = torch.zeros(k_eff, self.kernel_size, dtype=dtype)
+        for m in range(self.kernel_size):
+            matrix[m : m + self.antialias, m] = coeffs
+        return matrix
+
+    def _apply_antialias(self, w: torch.Tensor) -> torch.Tensor:
+        mat = (
+            self._antialias_matrix
+            if self._antialias_matrix.dtype == w.dtype
+            else self._antialias_matrix.to(w.dtype)
+        )
+        return mat @ w
 
     def forward(self, x):
         "x: input tensor of shape NHWC (2D) or NDHWC (3D)"
@@ -111,11 +116,11 @@ class DepthwiseConv1d(torch.nn.Module):
                 else self.weight2.to(x.dtype)
             )
             if self.antialias:
-                w = _apply_antialias(w, self.antialias)
-                w2 = _apply_antialias(w2, self.antialias)
+                w = self._apply_antialias(w)
+                w2 = self._apply_antialias(w2)
             x = fn(x, w, w2, self.use_3d, self.stride_w, self.stride_h)
             return self.pointwise(x) if self.pw == "post" else x
         if self.antialias:
-            w = _apply_antialias(w, self.antialias)
+            w = self._apply_antialias(w)
         x = fn(x, w, self.axis, self.use_3d, self.stride)
         return self.pointwise(x) if self.pw == "post" else x

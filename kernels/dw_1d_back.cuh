@@ -35,10 +35,18 @@
 // rq=0 always, so the kx=j loop below is equivalent to the old halo-windowed v/x decomposition
 // (same per-block dW atomic batching), just addressed through a single v-window instead of two
 // halo windows.
+//
+// One line per block, unmodified -- bit-identical to the pre-coarsening kernel. KEPT alongside
+// the coarsened variant below (not merged) because the coarsened kernel's g-loop + the
+// __launch_bounds__ needed to keep it launchable regress large-K (>=25), S=2 codegen even at
+// G==1 (measured up to 3x slower vs this kernel, see dw_1d_back.md) -- purely from the loop
+// *shape*/register-cap change, unrelated to any actual coarsening benefit at G==1. The dispatcher
+// only ever calls this variant when G==1 (dw1d_back_g_for(D)==1, i.e. D>32), which zero-risk
+// guarantees no regression there: it is exactly the kernel that shipped before this work.
 template <int K, int RX, int CB, int DBT, int S, bool TrivialT>
-__global__ void dw1d_fused_back_f32(const float *__restrict__ x, const float *__restrict__ w,
-                                    const float *__restrict__ v, float *__restrict__ dW,
-                                    float *__restrict__ dX, int C, int D, int Dout, int Targ)
+__global__ void dw1d_fused_back_f32_single(const float *__restrict__ x, const float *__restrict__ w,
+                                           const float *__restrict__ v, float *__restrict__ dW,
+                                           float *__restrict__ dX, int C, int D, int Dout, int Targ)
 {
     constexpr int DB = DBT * RX;
     constexpr int JMAX = (K + S - 1) / S;
@@ -143,6 +151,173 @@ __global__ void dw1d_fused_back_f32(const float *__restrict__ x, const float *__
         atomicAdd(&dW[(long long)s * C + c], dwp[s][ch]);
 }
 
+// Coarsened (G>1) variant of the kernel above: folds G lines (folded leading/trailing dims, i.e.
+// grid.x) per block. The per-line fixed cost here (v-window smem staging + a global atomicAdd
+// flush of the [K][CB] partial into the tiny [K,C] dW) doesn't shrink with D, but at small D each
+// block's real work (DB output cols x K taps) does -- so at small D that fixed cost, and above
+// all the GLOBAL atomic contention on dW (every block's flush hits the same K*C floats),
+// dominates and the block count itself is the problem. Folding G lines into one block divides the
+// block count (and so the dW flush traffic/contention) by ~G while leaving the per-line
+// v-window/tap-loop work unchanged; the dwp partial simply accumulates across all G lines before
+// a single flush. Only ever launched for G>1 (D<=32, small blocks, see dw1d_back_g_for) -- G==1
+// (D>32) uses dw1d_fused_back_f32_single above instead (see its comment for why).
+//
+// KNOWN PRE-EXISTING HANG (2026-09-22, out of scope here, see dw_1d_back.md): some large-D odd-K
+// shapes (e.g. K=17/25/27/31/33/35, D>=200, various S) intermittently hang -- CONFIRMED present
+// in the untouched pre-coarsening kernel too (bisected against git HEAD), so it predates and is
+// unrelated to the G-coarsening work in this file. Does not reproduce under `compute-sanitizer
+// --tool synccheck` or `cuda-gdb` (both change scheduling enough to avoid it -- the fingerprint
+// of a race, not a deterministic logic bug). Left for a dedicated future debugging session. Also
+// out of reach here since this kernel is never launched at the D>=128 shapes where it was seen
+// (G==1 there routes to dw1d_fused_back_f32_single).
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT>
+// Size-conditional minBlocksPerSM: strict (1) only for the large CB*DBT=512 (DBF=16) case where
+// the g-loop's reg pressure can hit the SM's per-thread budget (e.g. K=27+,S=2 -> 128 regs ->
+// silent cudaErrorLaunchOutOfResources); permissive (4) everywhere else -- a flat `,1` here was
+// measured to regress large-K, S=2 codegen at smaller block sizes (e.g. K=37,D=48,S=2: 3x slower)
+// even though no crash risk exists there. In practice G>1 only ever launches at D<=32 (small
+// blocks, CB*DBT well under 256), so the strict branch is dead code today -- kept as a guard rail
+// in case dw1d_back_g_for's bucket ever grows.
+__launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
+    __global__ void dw1d_fused_back_f32(const float *__restrict__ x, const float *__restrict__ w,
+                                        const float *__restrict__ v, float *__restrict__ dW,
+                                        float *__restrict__ dX, int C, int D, int Dout, int Targ,
+                                        long long NLines, int G)
+{
+    constexpr int DB = DBT * RX;
+    constexpr int JMAX = (K + S - 1) / S;
+    constexpr int VW = (DB - 1 + S - 1) / S + JMAX;
+    extern __shared__ float smf[];
+    float (*sv)[CB] = reinterpret_cast<float (*)[CB]>(smf);            // [VW][CB] v window (dX AND dW)
+    float (*dwp)[CB] = reinterpret_cast<float (*)[CB]>(smf + VW * CB); // [K][CB] partial dW (accumulated across this block's G lines)
+
+    long long T;
+    if constexpr (TrivialT)
+        T = 1;
+    else
+        T = Targ; // int, not long long: see the divide-width note in dw1d_f32
+    const int r = K / 2;
+    const int ch = threadIdx.x;                        // channel within block
+    const int c = blockIdx.z * CB + ch;                // global channel
+    const int tx = threadIdx.y;                        // col-subtile within block
+    const int base = blockIdx.y * DB;                  // first ipos (D-space) this block owns
+    const long long line0 = (long long)blockIdx.x * G; // first of this block's G lines, on grid.x
+    const int oc0 = tx * RX;
+    const int oposLo = (base + r) / S - (JMAX - 1); // see dw1d_dX_f32's bounds derivation
+
+    for (int s = tx; s < K; s += blockDim.y)
+        dwp[s][ch] = 0.f; // zeroed once; every g below accumulates into it (no per-line flush)
+
+    for (int g = 0; g < G; ++g)
+    {
+        const long long line = line0 + g;
+        const bool lineValid = line < NLines; // last block may own fewer than G lines
+        const long long leadingIdx = lineValid ? line / T : 0;
+        const long long trailingIdx = lineValid ? line % T : 0;
+
+        for (int s = tx; s < VW; s += blockDim.y)
+        {
+            const int opos = oposLo + s;
+            sv[s][ch] = (lineValid && opos >= 0 && opos < Dout) ? v[((leadingIdx * Dout + opos) * T + trailingIdx) * C + c] : 0.f;
+        }
+        __syncthreads(); // RAW for sv (+ dwp zero on g==0); also the WAR barrier for the PREVIOUS g's sv reads
+
+        float acc[RX]; // dX accumulators (output-stationary)
+        float xq[RX];  // x centered at this thread's own ipos -- no halo needed
+#pragma unroll
+        for (int rx = 0; rx < RX; ++rx)
+        {
+            acc[rx] = 0.f;
+            const int ipos = base + oc0 + rx;
+            xq[rx] = (lineValid && ipos < D) ? x[((leadingIdx * D + ipos) * T + trailingIdx) * C + c] : 0.f;
+        }
+
+#pragma unroll
+        for (int j = 0; j < JMAX; ++j)
+        {
+            if constexpr (S == 1)
+            {
+                const int kx = j;
+                const float wv = w[(long long)kx * C + c];
+                float dwsum = 0.f; // batch the RX contributions into one atomicAdd (rq=0 -> shared kx)
+#pragma unroll
+                for (int rx = 0; rx < RX; ++rx)
+                {
+                    const int opos = base + oc0 + rx + r - kx;
+                    const float vv = sv[opos - oposLo][ch];
+                    acc[rx] = fmaf(vv, wv, acc[rx]);
+                    dwsum = fmaf(vv, xq[rx], dwsum);
+                }
+                atomicAdd(&dwp[kx][ch], dwsum);
+            }
+            else
+            {
+#pragma unroll
+                for (int rx = 0; rx < RX; ++rx)
+                {
+                    const int ipos = base + oc0 + rx;
+                    const int rq = (ipos + r) % S;
+                    const int kx = rq + j * S;
+                    if (kx < K)
+                    {
+                        const int opos0 = (ipos + r) / S;
+                        const float vv = sv[opos0 - j - oposLo][ch];
+                        acc[rx] = fmaf(vv, w[(long long)kx * C + c], acc[rx]);
+                        atomicAdd(&dwp[kx][ch], vv * xq[rx]); // no cross-rx kx sharing possible here
+                    }
+                }
+            }
+        }
+
+        // dX store: block-uniform fast path (whole DB-tile inside D -> no per-store guard, the
+        // common full-tile case) vs a guarded path for the trailing partial tile when D is not a
+        // multiple of DB (ceil-div grid.y). `base + DB <= D` is warp-uniform, so no divergence.
+        if (lineValid)
+        {
+            if (base + DB <= D)
+            {
+#pragma unroll
+                for (int rx = 0; rx < RX; ++rx)
+                    dX[((leadingIdx * D + (base + oc0 + rx)) * T + trailingIdx) * C + c] = acc[rx];
+            }
+            else
+            {
+#pragma unroll
+                for (int rx = 0; rx < RX; ++rx)
+                {
+                    const int ipos = base + oc0 + rx;
+                    if (ipos < D)
+                        dX[((leadingIdx * D + ipos) * T + trailingIdx) * C + c] = acc[rx];
+                }
+            }
+        }
+        __syncthreads(); // all reads of sv (+ dX writes) must finish before the next g overwrites sv;
+                         // for the LAST g this is also the RAW barrier the flush below needs.
+    }
+
+    for (int s = tx; s < K; s += blockDim.y)
+        atomicAdd(&dW[(long long)s * C + c], dwp[s][ch]);
+}
+
+// Coarsening factor G for dw1d_fused_back_f32/h2: how many lines one block folds together (see
+// the kernel's header comment). Tuned empirically (dw_1d_back.md): G=4 wins at D<=32 (G=8/16
+// over-coarsen -- too few blocks left to fill the GPU, actually REGRESSING vs G=1 at small D);
+// D>32 shows no benefit from any G (blocks are already plentiful / per-block work already large
+// enough), so G=1 there is both safest and fastest -- identical to the original single-line
+// kernel behavior.
+// -DDW1D_BACK_G_OVERRIDE=N pins G to a fixed value for tuning sweeps (bypasses the D buckets).
+#ifdef DW1D_BACK_G_OVERRIDE
+constexpr int dw1d_back_g_for(int d)
+{
+    return DW1D_BACK_G_OVERRIDE;
+}
+#else
+constexpr int dw1d_back_g_for(int d)
+{
+    return d <= 32 ? 4 : 1;
+}
+#endif
+
 // ---- launch dispatch (templated on <C,D,RX>, runtime K walk; mirrors dw_1d.cuh) --------
 template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX>
 static void dispatch_fused_back_f32(int k, const float *x, const float *w, const float *v,
@@ -159,20 +334,43 @@ static void dispatch_fused_back_f32(int k, const float *x, const float *w, const
             constexpr int JMAX = (K + S - 1) / S;
             constexpr int VW = (DB - 1 + S - 1) / S + JMAX;
             const int D = e.dwork, Dout = e.dout;
+            const int G = dw1d_back_g_for(D);
             dim3 b(CBF, DBF);
-            dim3 g((unsigned)e.lines, (D + DB - 1) / DB, C / CBF);
             const size_t smem = (size_t)(VW + K) * CBF * sizeof(float);
+            // G==1 routes to the untouched single-line kernel (see its comment). Also route there
+            // for K>=35 with S!=1 even when G>1 (D<=32): measured a SEPARATE large-K regression
+            // inside the coarsened kernel itself at this (K,S) corner (e.g. K=35,D=21,S=2: 0.59x)
+            // that the baseline kernel does not have -- a compile-time (K,S) check since both are
+            // template params, so it costs nothing at other (K,S).
+            if (G == 1 || (K >= 35 && S != 1))
+            {
+                dim3 gs((unsigned)e.lines, (D + DB - 1) / DB, C / CBF);
+                if (e.t == 1)
+                {
+                    cudaFuncSetAttribute(dw1d_fused_back_f32_single<K, RX, CBF, DBF, S, true>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+                    dw1d_fused_back_f32_single<K, RX, CBF, DBF, S, true><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                }
+                else
+                {
+                    cudaFuncSetAttribute(dw1d_fused_back_f32_single<K, RX, CBF, DBF, S, false>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+                    dw1d_fused_back_f32_single<K, RX, CBF, DBF, S, false><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                }
+                return;
+            }
+            dim3 g((unsigned)((e.lines + G - 1) / G), (D + DB - 1) / DB, C / CBF);
             if (e.t == 1)
             {
                 cudaFuncSetAttribute(dw1d_fused_back_f32<K, RX, CBF, DBF, S, true>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_f32<K, RX, CBF, DBF, S, true><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                dw1d_fused_back_f32<K, RX, CBF, DBF, S, true><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G);
             }
             else
             {
                 cudaFuncSetAttribute(dw1d_fused_back_f32<K, RX, CBF, DBF, S, false>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_f32<K, RX, CBF, DBF, S, false><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                dw1d_fused_back_f32<K, RX, CBF, DBF, S, false><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G);
             }
         }
         else
@@ -452,7 +650,9 @@ static void dispatch_dX_f32_cwalk_ext(int c, int k, const float *w, const float 
     {
         if (c == C)
         {
-            const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
+            // dw1d_dX_f32 tiles blockIdx.y over the D (ipos) space, not Dout -- size DBF off
+            // e.dwork so DB isn't ~S x too small under stride (was e.dout, inflating grid.y).
+            const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
             dispatch_dX_f32_c<C, Klo, Khi, S>(dbf, k, w, v, dX, e, stream, axis);
         }
         else
@@ -510,7 +710,9 @@ static void dispatch_fused_back_f32_cwalk_ext(int c, int k, const float *x, cons
     {
         if (c == C)
         {
-            const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
+            // dw1d_fused_back_f32 tiles blockIdx.y over the D (ipos) space, not Dout -- size DBF
+            // off e.dwork (was e.dout, which under stride inflated grid.y by ~S x).
+            const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
             dispatch_fused_back_f32_c<C, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream, axis);
         }
         else
@@ -682,10 +884,15 @@ static inline void dispatch_back_f32_ext(int c, const int *spatial, int rank, in
 // ---- A) fused dX + dW (one pass, small K) — h2 I/O, float2 accum ------------
 // v-window-only decomposition (no x-halo, x read as a per-thread register), same as the f32
 // fused kernel above -- generic over S (hardcoded to 1 by the dispatcher below).
+//
+// One line per block, unmodified -- bit-identical to the pre-coarsening kernel. KEPT alongside
+// the coarsened variant below for the same reason as dw1d_fused_back_f32_single (see its
+// comment): the coarsened kernel's loop+launch_bounds regress large-K, S=2 codegen even at G==1.
+// The dispatcher only calls this variant when G==1.
 template <int K, int RX, int CB, int DBT, int S, bool TrivialT>
-__global__ void dw1d_fused_back_h2(const half *__restrict__ x, const half *__restrict__ w,
-                                   const half *__restrict__ v, float *__restrict__ dW,
-                                   half *__restrict__ dX, int C, int D, int Dout, int Targ)
+__global__ void dw1d_fused_back_h2_single(const half *__restrict__ x, const half *__restrict__ w,
+                                          const half *__restrict__ v, float *__restrict__ dW,
+                                          half *__restrict__ dX, int C, int D, int Dout, int Targ)
 {
     constexpr int DB = DBT * RX;
     constexpr int JMAX = (K + S - 1) / S;
@@ -802,6 +1009,154 @@ __global__ void dw1d_fused_back_h2(const half *__restrict__ x, const half *__res
         }
     }
     __syncthreads(); // all threads' dwx/dwy atomicAdds above must land before the flush reads them
+    for (int s = tx; s < K; s += blockDim.y)
+    {
+        atomicAdd(&dW[(long long)s * C + 2 * c], dwx[s][ch]); // fp32 scratch, real channel 2*c
+        atomicAdd(&dW[(long long)s * C + 2 * c + 1], dwy[s][ch]);
+    }
+}
+
+// Coarsened (G>1) variant of the kernel above (see dw1d_fused_back_f32's coarsened-kernel comment
+// for the rationale). Only ever launched for G>1 (D<=32); G==1 uses
+// dw1d_fused_back_h2_single above instead (see its comment for why: avoids a measured large-K,
+// S=2 regression from this kernel's loop+launch_bounds). Same size-conditional
+// __launch_bounds__ reasoning as the f32 kernel applies (see its comment) -- strict cap only at
+// the large CB*DBT=512 case, permissive elsewhere; in practice dead code today since G>1 only
+// launches at small CB*DBT.
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT>
+__launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
+    __global__ void dw1d_fused_back_h2(const half *__restrict__ x, const half *__restrict__ w,
+                                       const half *__restrict__ v, float *__restrict__ dW,
+                                       half *__restrict__ dX, int C, int D, int Dout, int Targ,
+                                       long long NLines, int G)
+{
+    constexpr int DB = DBT * RX;
+    constexpr int JMAX = (K + S - 1) / S;
+    constexpr int VW = (DB - 1 + S - 1) / S + JMAX;
+    extern __shared__ float smf[];
+    half2(*sv)[CB] = reinterpret_cast<half2(*)[CB]>(smf); // [VW][CB] v window (dX AND dW)
+    // SoA partial (see dw1d_dW_h2_r): float2 would give the dW smem atomics an 8-byte stride -> 2-way
+    // bank conflicts (2*ch); separate float planes are bank=ch, conflict-free. Same bytes as float2[K][CB].
+    float (*dwx)[CB] = reinterpret_cast<float (*)[CB]>(smf + VW * CB);          // [K][CB] (accumulated across this block's G lines)
+    float (*dwy)[CB] = reinterpret_cast<float (*)[CB]>(smf + VW * CB + K * CB); // [K][CB]
+
+    long long T;
+    if constexpr (TrivialT)
+        T = 1;
+    else
+        T = Targ; // int, not long long: see the divide-width note in dw1d_f32
+    const int r = K / 2;
+    const int Ch = C / 2;                              // half2-channels
+    const int ch = threadIdx.x;                        // half2-channel within block
+    const int c = blockIdx.z * CB + ch;                // global half2-channel
+    const int tx = threadIdx.y;                        // col-subtile within block
+    const int base = blockIdx.y * DB;                  // first ipos (D-space) this block owns
+    const long long line0 = (long long)blockIdx.x * G; // first of this block's G lines, on grid.x
+    const int oc0 = tx * RX;
+    const int oposLo = (base + r) / S - (JMAX - 1); // see dw1d_dX_f32's bounds derivation
+
+    const half2 *x2 = reinterpret_cast<const half2 *>(x);
+    const half2 *w2 = reinterpret_cast<const half2 *>(w);
+    const half2 *v2 = reinterpret_cast<const half2 *>(v);
+    half2 *dX2 = reinterpret_cast<half2 *>(dX);
+
+    for (int s = tx; s < K; s += blockDim.y)
+    {
+        dwx[s][ch] = 0.f; // zeroed once; every g below accumulates into it (no per-line flush)
+        dwy[s][ch] = 0.f;
+    }
+
+    for (int g = 0; g < G; ++g)
+    {
+        const long long line = line0 + g;
+        const bool lineValid = line < NLines; // last block may own fewer than G lines
+        const long long leadingIdx = lineValid ? line / T : 0;
+        const long long trailingIdx = lineValid ? line % T : 0;
+
+        for (int s = tx; s < VW; s += blockDim.y)
+        {
+            const int opos = oposLo + s;
+            sv[s][ch] = (lineValid && opos >= 0 && opos < Dout) ? v2[((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c] : __float2half2_rn(0.f);
+        }
+        __syncthreads(); // RAW for sv (+ dwx/dwy zero on g==0); also the WAR barrier for the PREVIOUS g's sv reads
+
+        float2 acc[RX]; // dX accumulators (output-stationary)
+        float2 xq[RX];  // x centered at this thread's own ipos -- no halo needed
+#pragma unroll
+        for (int rx = 0; rx < RX; ++rx)
+        {
+            acc[rx] = make_float2(0.f, 0.f);
+            const int ipos = base + oc0 + rx;
+            xq[rx] = (lineValid && ipos < D) ? __half22float2(x2[((leadingIdx * D + ipos) * T + trailingIdx) * Ch + c]) : make_float2(0.f, 0.f);
+        }
+
+#pragma unroll
+        for (int j = 0; j < JMAX; ++j)
+        {
+            if constexpr (S == 1)
+            {
+                const int kx = j;
+                const float2 wv = __half22float2(w2[(long long)kx * Ch + c]);
+                float2 dwsum = make_float2(0.f, 0.f); // batch the RX contributions into one atomicAdd (rq=0 -> shared kx)
+#pragma unroll
+                for (int rx = 0; rx < RX; ++rx)
+                {
+                    const int opos = base + oc0 + rx + r - kx;
+                    const float2 vv = __half22float2(sv[opos - oposLo][ch]);
+                    acc[rx].x = fmaf(vv.x, wv.x, acc[rx].x);
+                    acc[rx].y = fmaf(vv.y, wv.y, acc[rx].y);
+                    dwsum.x = fmaf(vv.x, xq[rx].x, dwsum.x);
+                    dwsum.y = fmaf(vv.y, xq[rx].y, dwsum.y);
+                }
+                atomicAdd(&dwx[kx][ch], dwsum.x);
+                atomicAdd(&dwy[kx][ch], dwsum.y);
+            }
+            else
+            {
+#pragma unroll
+                for (int rx = 0; rx < RX; ++rx)
+                {
+                    const int ipos = base + oc0 + rx;
+                    const int rq = (ipos + r) % S;
+                    const int kx = rq + j * S;
+                    if (kx < K)
+                    {
+                        const int opos0 = (ipos + r) / S;
+                        const float2 vv = __half22float2(sv[opos0 - j - oposLo][ch]);
+                        const float2 wv = __half22float2(w2[(long long)kx * Ch + c]);
+                        acc[rx].x = fmaf(vv.x, wv.x, acc[rx].x);
+                        acc[rx].y = fmaf(vv.y, wv.y, acc[rx].y);
+                        atomicAdd(&dwx[kx][ch], vv.x * xq[rx].x); // no cross-rx kx sharing possible here
+                        atomicAdd(&dwy[kx][ch], vv.y * xq[rx].y);
+                    }
+                }
+            }
+        }
+
+        // dX store: block-uniform fast path (whole DB-tile inside D) vs guarded trailing tile.
+        if (lineValid)
+        {
+            if (base + DB <= D)
+            {
+#pragma unroll
+                for (int rx = 0; rx < RX; ++rx)
+                    dX2[((leadingIdx * D + (base + oc0 + rx)) * T + trailingIdx) * Ch + c] = __float22half2_rn(acc[rx]);
+            }
+            else
+            {
+#pragma unroll
+                for (int rx = 0; rx < RX; ++rx)
+                {
+                    const int ipos = base + oc0 + rx;
+                    if (ipos < D)
+                        dX2[((leadingIdx * D + ipos) * T + trailingIdx) * Ch + c] = __float22half2_rn(acc[rx]);
+                }
+            }
+        }
+        __syncthreads(); // all reads of sv (+ dX writes) must finish before the next g overwrites sv;
+                         // for the LAST g this is also the RAW barrier the flush below needs.
+    }
+
     for (int s = tx; s < K; s += blockDim.y)
     {
         atomicAdd(&dW[(long long)s * C + 2 * c], dwx[s][ch]); // fp32 scratch, real channel 2*c
@@ -929,20 +1284,40 @@ static void dispatch_fused_back_h2(int k, const half *x, const half *w, const ha
             constexpr int JMAX = (K + S - 1) / S;
             constexpr int VW = (DB - 1 + S - 1) / S + JMAX;
             const int D = e.dwork, Dout = e.dout;
+            const int G = dw1d_back_g_for(D);
             dim3 b(CBH, DBF);
-            dim3 g((unsigned)e.lines, (D + DB - 1) / DB, (C / 2) / CBH);
             const size_t smem = (size_t)(VW * CBH) * sizeof(half2) + (size_t)(K * CBH) * sizeof(float2);
+            // G==1 routes to the untouched single-line kernel; also for K>=35,S!=1 even at G>1 --
+            // see the f32 dispatcher's twin comment (same measured regression corner).
+            if (G == 1 || (K >= 35 && S != 1))
+            {
+                dim3 gs((unsigned)e.lines, (D + DB - 1) / DB, (C / 2) / CBH);
+                if (e.t == 1)
+                {
+                    cudaFuncSetAttribute(dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, true>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+                    dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, true><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                }
+                else
+                {
+                    cudaFuncSetAttribute(dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, false>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+                    dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, false><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                }
+                return;
+            }
+            dim3 g((unsigned)((e.lines + G - 1) / G), (D + DB - 1) / DB, (C / 2) / CBH);
             if (e.t == 1)
             {
                 cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, S, true>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_h2<K, RX, CBH, DBF, S, true><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                dw1d_fused_back_h2<K, RX, CBH, DBF, S, true><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G);
             }
             else
             {
                 cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, S, false>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_h2<K, RX, CBH, DBF, S, false><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                dw1d_fused_back_h2<K, RX, CBH, DBF, S, false><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G);
             }
         }
         else
@@ -1145,7 +1520,8 @@ static void dispatch_dX_h2_cwalk_ext(int c, int k, const half *w, const half *v,
     {
         if (c == C)
         {
-            const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
+            // see the f32 dispatch_dX_f32_cwalk_ext twin: size off e.dwork (D-space), not Dout.
+            const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
             dispatch_dX_h2_c<C, Klo, Khi, S>(dbf, k, w, v, dX, e, stream, axis);
         }
         else
@@ -1199,7 +1575,8 @@ static void dispatch_fused_back_h2_cwalk_ext(int c, int k, const half *x, const 
     {
         if (c == C)
         {
-            const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
+            // see the f32 dispatch_fused_back_f32_cwalk_ext twin: size off e.dwork (D-space).
+            const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
             dispatch_fused_back_h2_c<C, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream, axis);
         }
         else
