@@ -16,38 +16,42 @@ _FUSED_FORWARD_FUNCS = {
 }
 
 
+def _autocast_input(x: torch.Tensor) -> torch.Tensor:
+    if (
+        x.dtype == torch.float32
+        and torch.is_autocast_enabled("cuda")
+        and torch.get_autocast_dtype("cuda") == torch.float16
+    ):
+        return x.to(torch.float16)
+    return x
+
+
+def _lookup(table, dtype):
+    fn = table.get(dtype)
+    if fn is None:
+        raise TypeError(f"Unsupported input dtype {dtype}; expected float32 or float16")
+    return fn
+
+
 class DepthwiseConv1d(torch.nn.Module):
     def __init__(
         self,
-        channels,
-        kernel_size,
-        axis: Literal[0, 1, 2] = 0,  # ignored in the fused case
-        use_3d=False,
-        fused=False,
-        stride=1,
-        pw: Literal["post", "pre"] | None = "post",
+        channels: int,
+        kernel_size: int,
+        axis: Literal[0, 1, 2] = 0,
+        stride: int = 1,
         antialias: int | bool = False,
-        out_channels=None,
     ):
         super().__init__()
-        c_in = channels
-        c_out = out_channels if out_channels is not None else channels
-        # "pre" changes the channel count before the depthwise, so it runs at c_out.
-        dw_channels = c_out if pw == "pre" else c_in
-        self.weight = torch.nn.Parameter(torch.empty(kernel_size, dw_channels))
-        self.weight2 = None
-        if fused:
-            self.weight2 = torch.nn.Parameter(torch.empty(kernel_size, dw_channels))
-            torch.nn.init.kaiming_uniform_(self.weight2)
-        self.axis = axis
-        self.use_3d = use_3d
-        self.fused = fused
-        self.pw = pw
-        self.antialias = int(antialias) if antialias else 0
+        if kernel_size % 2 == 0:
+            raise ValueError(f"kernel_size must be odd, got {kernel_size}")
+        self.channels = channels
         self.kernel_size = kernel_size
+        self.axis = axis
+        self.stride = stride
+        self.antialias = int(antialias) if antialias else 0
+        self.weight = torch.nn.Parameter(torch.empty(channels, 1, kernel_size))
         if self.antialias:
-            # Precomputed once: folds blur-tap construction + per-channel conv into a single
-            # matmul shared across channels, done once instead of every forward call.
             self.register_buffer(
                 "_antialias_matrix",
                 self._binomial_blur_matrix(dtype=torch.float32),
@@ -55,19 +59,7 @@ class DepthwiseConv1d(torch.nn.Module):
             )
         else:
             self._antialias_matrix = None
-        # Fused runs W then H, so stride may be given per axis as (stride_w, stride_h).
-        if fused:
-            sw, sh = (stride, stride) if isinstance(stride, int) else tuple(stride)
-            self.stride_w, self.stride_h = sw, sh
-            self.stride = (sw, sh)
-        else:
-            self.stride = stride
-        self.pointwise = None
-        if pw is not None:
-            self.pointwise = torch.nn.Linear(c_in, c_out)
-        elif c_out != c_in:
-            raise ValueError("out_channels requires a pointwise (pw='pre' or 'post')")
-        torch.nn.init.kaiming_uniform_(self.weight)
+        self.reset_parameters()
 
     def _binomial_blur_matrix(self, *, dtype: torch.dtype) -> torch.Tensor:
         """(K+Kb-1, K) banded Toeplitz matrix s.t. `matrix @ w` == the full 1D conv of `w`
@@ -86,41 +78,79 @@ class DepthwiseConv1d(torch.nn.Module):
             matrix[m : m + self.antialias, m] = coeffs
         return matrix
 
-    def _apply_antialias(self, w: torch.Tensor) -> torch.Tensor:
-        mat = (
-            self._antialias_matrix
-            if self._antialias_matrix.dtype == w.dtype
-            else self._antialias_matrix.to(w.dtype)
-        )
-        return mat @ w
+    def reset_parameters(self):
+        torch.nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+
+    def _as_conv1d_weight(self, w):
+        if w.dim() == 3:
+            return w
+        spatial = w.shape[2:]
+        k_dim = len(spatial) - 1 - self.axis
+        if w.shape[1] != 1 or any(s != 1 for i, s in enumerate(spatial) if i != k_dim):
+            raise ValueError(
+                f"weight {tuple(w.shape)} is not a 1D kernel along axis {self.axis}"
+            )
+        return w.reshape(w.shape[0], 1, spatial[k_dim])
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        key = prefix + "weight"
+        if key in state_dict:
+            state_dict[key] = self._as_conv1d_weight(state_dict[key])
+        super()._load_from_state_dict(state_dict, prefix, *args)
+
+    def taps(self, dtype: torch.dtype) -> torch.Tensor:
+        """(K_eff, C) kernel layout expected by the ops."""
+        w = self.weight.to(dtype).reshape(self.channels, self.kernel_size).t()
+        if self.antialias:
+            w = self._antialias_matrix.to(dtype) @ w
+        return w
 
     def forward(self, x):
-        "x: input tensor of shape NHWC (2D) or NDHWC (3D)"
-        if self.pw == "pre":
-            x = self.pointwise(x)
+        "x: NHWC (2D) or NDHWC (3D)"
+        x = _autocast_input(x)
+        fn = _lookup(_FORWARD_FUNCS, x.dtype)
+        return fn(x, self.taps(x.dtype), self.axis, x.dim() == 5, self.stride)
+
+
+class SeparableDepthwiseConv3d(torch.nn.Module):
+    """Depthwise 3D convolution factorized into three axis-wise 1D depthwise
+    convolutions (k x 1 x 1, 1 x k x 1, 1 x 1 x k).
+
+    `fused` only selects the W+H fused kernel; parameters and state dict are identical.
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        kernel_size: int,
+        fused: bool = False,
+        stride: int = 1,
+        antialias: int = 0,
+    ):
+        super().__init__()
+        self.fused = fused
+        self.conv_w, self.conv_h, self.conv_d = (
+            DepthwiseConv1d(channels, kernel_size, axis, stride, antialias)
+            for axis in range(3)
+        )
+
+    def forward(self, x):
+        "x: NCDHW, ideally channels_last_3d (otherwise copied)"
+        x = x.permute(0, 2, 3, 4, 1)
+        if not x.is_contiguous():
+            x = x.contiguous()
+        x = _autocast_input(x)
         if self.fused:
-            fn = _FUSED_FORWARD_FUNCS.get(x.dtype)
+            fn = _lookup(_FUSED_FORWARD_FUNCS, x.dtype)
+            x = fn(
+                x,
+                self.conv_w.taps(x.dtype),
+                self.conv_h.taps(x.dtype),
+                True,
+                self.conv_w.stride,
+                self.conv_h.stride,
+            )
         else:
-            fn = _FORWARD_FUNCS.get(x.dtype)
-        if fn is None:
-            raise TypeError(
-                f"Unsupported input dtype {x.dtype}; expected float32 or float16"
-            )
-        w = (
-            self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
-        )  # for autocast
-        if self.fused and self.weight2 is not None:
-            w2 = (
-                self.weight2
-                if self.weight2.dtype == x.dtype
-                else self.weight2.to(x.dtype)
-            )
-            if self.antialias:
-                w = self._apply_antialias(w)
-                w2 = self._apply_antialias(w2)
-            x = fn(x, w, w2, self.use_3d, self.stride_w, self.stride_h)
-            return self.pointwise(x) if self.pw == "post" else x
-        if self.antialias:
-            w = self._apply_antialias(w)
-        x = fn(x, w, self.axis, self.use_3d, self.stride)
-        return self.pointwise(x) if self.pw == "post" else x
+            x = self.conv_h(self.conv_w(x))
+        x = self.conv_d(x)
+        return x.permute(0, 4, 1, 2, 3)
