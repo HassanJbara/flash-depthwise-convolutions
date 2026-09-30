@@ -215,17 +215,18 @@ static inline void dispatch_fused_wh_back_shaped(int c, const int *spatial, int 
 }
 
 // Deployed any-shape h2 fused backward; dW accumulates in FP32 and is down-converted once.
+template <typename E>
 static inline void dispatch_fused_wh_back_h2_shaped(int c, const int *spatial, int rank, int k, int sw, int sh,
-                                                    const half *x, const half *w_w, const half *w_h,
-                                                    const half *dout, half *dx, half *dw_w, half *dw_h,
+                                                    const E *x, const E *w_w, const E *w_h,
+                                                    const E *dout, E *dx, E *dw_w, E *dw_h,
                                                     int N, cudaStream_t stream = 0, int SB = 4)
 {
     const Dw1dFusedPlanes p = dw1d_fused_planes(c, spatial, rank, sw, sh, N);
     const int spIn[2] = {p.H, p.W};
     const int spMid[2] = {p.H, p.Wout};
-    half *mid = nullptr, *dmid = nullptr;
-    cudaMallocAsync(&mid, (size_t)SB * p.mid * sizeof(half), stream);
-    cudaMallocAsync(&dmid, (size_t)SB * p.mid * sizeof(half), stream);
+    E *mid = nullptr, *dmid = nullptr;
+    cudaMallocAsync(&mid, (size_t)SB * p.mid * sizeof(E), stream);
+    cudaMallocAsync(&dmid, (size_t)SB * p.mid * sizeof(E), stream);
     float *dWf_w = nullptr, *dWf_h = nullptr;
     cudaMallocAsync(&dWf_w, (size_t)k * c * sizeof(float), stream);
     cudaMallocAsync(&dWf_h, (size_t)k * c * sizeof(float), stream);
@@ -234,17 +235,17 @@ static inline void dispatch_fused_wh_back_h2_shaped(int c, const int *spatial, i
     for (long long s = 0; s < p.Neff; s += SB)
     {
         const int nb = (int)((p.Neff - s < SB) ? (p.Neff - s) : SB);
-        const half *xs = x + (size_t)s * p.in;
-        const half *douts = dout + (size_t)s * p.out;
-        half *dxs = dx + (size_t)s * p.in;
+        const E *xs = x + (size_t)s * p.in;
+        const E *douts = dout + (size_t)s * p.out;
+        E *dxs = dx + (size_t)s * p.in;
         dispatch_smem_pipe_h2_mt_ext(c, spIn, 2, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, sw);
         dispatch_back_h2_accum_shaped(c, spMid, 2, k, mid, w_h, dmid, dWf_h, douts, nb, stream, Dw1dAxis::H, sh);
         dispatch_back_h2_accum_shaped(c, spIn, 2, k, xs, w_w, dxs, dWf_w, dmid, nb, stream, Dw1dAxis::W, sw);
     }
     const long long n = (long long)k * c;
     const int nthr = 256, nblk = (int)((n + nthr - 1) / nthr);
-    dw1d_cast_f32_to_h<<<nblk, nthr, 0, stream>>>(dWf_w, dw_w, n);
-    dw1d_cast_f32_to_h<<<nblk, nthr, 0, stream>>>(dWf_h, dw_h, n);
+    dw1d_cast_f32_to<<<nblk, nthr, 0, stream>>>(dWf_w, dw_w, n);
+    dw1d_cast_f32_to<<<nblk, nthr, 0, stream>>>(dWf_h, dw_h, n);
     cudaFreeAsync(mid, stream);
     cudaFreeAsync(dmid, stream);
     cudaFreeAsync(dWf_w, stream);
@@ -331,11 +332,12 @@ static inline void dispatch_fused_wh_back_adaptive(int c, int d, int k, const fl
 // the h2 forward across K (the block-starved large-K passes benefit most). SB=2 stays optimal for f32
 // because its 4MB images put SB=4 at 32MB, near the L2 edge.
 // Deployed h2 entry; twin of dispatch_fused_wh_shaped.
+template <typename E>
 static inline void dispatch_fused_wh_h2_shaped(int c, const int *spatial, int rank, int k, int sw, int sh,
-                                               const half *x, const half *w_w, const half *w_h, half *out,
+                                               const E *x, const E *w_w, const E *w_h, E *out,
                                                int N, cudaStream_t stream = 0, int SBsel = 4)
 {
-    auto pass = [&](const int *s2, Dw1dAxis ax, int st, int nb, const half *src, const half *wts, half *dst)
+    auto pass = [&](const int *s2, Dw1dAxis ax, int st, int nb, const E *src, const E *wts, E *dst)
     { dispatch_smem_pipe_h2_mt_ext(c, s2, 2, k, src, wts, dst, nb, stream, ax, st); };
     if (SBsel >= 32)
         dw1d_fused_slab<32>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
@@ -347,24 +349,24 @@ static inline void dispatch_fused_wh_h2_shaped(int c, const int *spatial, int ra
         dw1d_fused_slab<2>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
 }
 
-template <int SB = 4>
-static inline void dispatch_fused_wh_h2(int c, int d, int k, const half *x, const half *w_w,
-                                        const half *w_h, half *out, int N, cudaStream_t stream = 0, bool use_3d = false)
+template <int SB = 4, typename E>
+static inline void dispatch_fused_wh_h2(int c, int d, int k, const E *x, const E *w_w,
+                                        const E *w_h, E *out, int N, cudaStream_t stream = 0, bool use_3d = false)
 {
     const int sp[3] = {d, d, d};
     dw1d_fused_slab<SB>(c, sp, use_3d ? 3 : 2, 1, 1, x, w_w, w_h, out, N, stream,
-                        [&](const int *s2, Dw1dAxis ax, int st, int nb, const half *src, const half *wts, half *dst)
+                        [&](const int *s2, Dw1dAxis ax, int st, int nb, const E *src, const E *wts, E *dst)
                         { dispatch_smem_pipe_h2_mt_ext(c, s2, 2, k, src, wts, dst, nb, stream, ax, st); });
 }
 
 // Any-shape / per-axis-stride h2 twin of dispatch_fused_wh_ext.
-template <int SB = 4, int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int G = GVAL, int Cc = DW1D_C_STEP, int Chi = DW1D_C_MAX>
+template <int SB = 4, int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int G = GVAL, int Cc = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
 static inline void dispatch_fused_wh_h2_ext(int c, const int *spatial, int rank, int k, int sw, int sh,
-                                            const half *x, const half *w_w, const half *w_h, half *out,
+                                            const E *x, const E *w_w, const E *w_h, E *out,
                                             int N, cudaStream_t stream = 0)
 {
     dw1d_fused_slab<SB>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream,
-                        [&](const int *s2, Dw1dAxis ax, int st, int nb, const half *src, const half *wts, half *dst)
+                        [&](const int *s2, Dw1dAxis ax, int st, int nb, const E *src, const E *wts, E *dst)
                         { dispatch_smem_pipe_h2_ext<Klo, Khi, G, Cc, Chi>(c, s2, 2, k, src, wts, dst, nb, stream, ax, st); });
 }
 
@@ -376,18 +378,18 @@ static inline void dispatch_fused_wh_h2_ext(int c, const int *spatial, int rank,
 // backward): the fp32 accumulators dWf_w/dWf_h are zeroed once, each slab atomicAdds in, and both are
 // down-converted to fp16 dw_w/dw_h once at the end. SB is the L2 knob (default 4, same as the h2
 // forward and for the same reason -- measured ~1.04-1.10x over SB=2 across K).
-template <int SB = 4>
-static inline void dispatch_fused_wh_back_h2(int c, int d, int k, const half *x, const half *w_w,
-                                             const half *w_h, const half *dout, half *dx,
-                                             half *dw_w, half *dw_h, int N, cudaStream_t stream = 0, bool use_3d = false)
+template <int SB = 4, typename E>
+static inline void dispatch_fused_wh_back_h2(int c, int d, int k, const E *x, const E *w_w,
+                                             const E *w_h, const E *dout, E *dx,
+                                             E *dw_w, E *dw_h, int N, cudaStream_t stream = 0, bool use_3d = false)
 {
     // Z-fold trick (see dispatch_fused_wh above): 3D backward is bit-identical to 2D backward with
     // Z folded into the batch count, so the slab loop always chunks at one-plane granularity.
     const long long Neff = use_3d ? (long long)N * d : N;
     const size_t imgsz = (size_t)d * d * c;
-    half *mid = nullptr, *dmid = nullptr; // reused SB-plane intermediates (stay L2-resident)
-    cudaMallocAsync(&mid, (size_t)SB * imgsz * sizeof(half), stream);
-    cudaMallocAsync(&dmid, (size_t)SB * imgsz * sizeof(half), stream);
+    E *mid = nullptr, *dmid = nullptr; // reused SB-plane intermediates (stay L2-resident)
+    cudaMallocAsync(&mid, (size_t)SB * imgsz * sizeof(E), stream);
+    cudaMallocAsync(&dmid, (size_t)SB * imgsz * sizeof(E), stream);
     // fp32 accumulators for the two split-K dW reductions; zeroed once, each slab atomicAdds in.
     float *dWf_w = nullptr, *dWf_h = nullptr;
     cudaMallocAsync(&dWf_w, (size_t)k * c * sizeof(float), stream);
@@ -397,9 +399,9 @@ static inline void dispatch_fused_wh_back_h2(int c, int d, int k, const half *x,
     for (long long s = 0; s < Neff; s += SB)
     {
         const int nb = (int)((Neff - s < SB) ? (Neff - s) : SB); // last slab may be short
-        const half *xs = x + (size_t)s * imgsz;
-        const half *douts = dout + (size_t)s * imgsz;
-        half *dxs = dx + (size_t)s * imgsz;
+        const E *xs = x + (size_t)s * imgsz;
+        const E *douts = dout + (size_t)s * imgsz;
+        E *dxs = dx + (size_t)s * imgsz;
         // recompute the forward W intermediate for this slab (stays L2-resident for the H backward)
         dispatch_smem_pipe_h2_mt(c, d, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, false);
         // back through H: (mid, w_h; dout) -> dmid (dX) + dWf_h (fp32 dW accumulator)
@@ -410,8 +412,8 @@ static inline void dispatch_fused_wh_back_h2(int c, int d, int k, const half *x,
     // down-convert both fp32 dW accumulators to fp16 once
     const long long n = (long long)k * c;
     const int nthr = 256, nblk = (int)((n + nthr - 1) / nthr);
-    dw1d_cast_f32_to_h<<<nblk, nthr, 0, stream>>>(dWf_w, dw_w, n);
-    dw1d_cast_f32_to_h<<<nblk, nthr, 0, stream>>>(dWf_h, dw_h, n);
+    dw1d_cast_f32_to<<<nblk, nthr, 0, stream>>>(dWf_w, dw_w, n);
+    dw1d_cast_f32_to<<<nblk, nthr, 0, stream>>>(dWf_h, dw_h, n);
     cudaFreeAsync(mid, stream);
     cudaFreeAsync(dmid, stream);
     cudaFreeAsync(dWf_w, stream);
@@ -420,19 +422,19 @@ static inline void dispatch_fused_wh_back_h2(int c, int d, int k, const half *x,
 
 // Any-shape / per-axis-stride h2 twin of dispatch_fused_wh_back_ext (see there for the pass
 // structure). dW still accumulates in FP32 across slabs and is down-converted once at the end.
-template <int SB = 4, int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int Cc = DW1D_C_STEP, int Chi = DW1D_C_MAX>
+template <int SB = 4, int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int Cc = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
 static inline void dispatch_fused_wh_back_h2_ext(int c, const int *spatial, int rank, int k, int sw, int sh,
-                                                 const half *x, const half *w_w, const half *w_h,
-                                                 const half *dout, half *dx, half *dw_w, half *dw_h,
+                                                 const E *x, const E *w_w, const E *w_h,
+                                                 const E *dout, E *dx, E *dw_w, E *dw_h,
                                                  int N, cudaStream_t stream = 0)
 {
     const Dw1dFusedPlanes p = dw1d_fused_planes(c, spatial, rank, sw, sh, N);
     const int spIn[2] = {p.H, p.W};
     const int spMid[2] = {p.H, p.Wout};
 
-    half *mid = nullptr, *dmid = nullptr;
-    cudaMallocAsync(&mid, (size_t)SB * p.mid * sizeof(half), stream);
-    cudaMallocAsync(&dmid, (size_t)SB * p.mid * sizeof(half), stream);
+    E *mid = nullptr, *dmid = nullptr;
+    cudaMallocAsync(&mid, (size_t)SB * p.mid * sizeof(E), stream);
+    cudaMallocAsync(&dmid, (size_t)SB * p.mid * sizeof(E), stream);
     float *dWf_w = nullptr, *dWf_h = nullptr;
     cudaMallocAsync(&dWf_w, (size_t)k * c * sizeof(float), stream);
     cudaMallocAsync(&dWf_h, (size_t)k * c * sizeof(float), stream);
@@ -441,17 +443,17 @@ static inline void dispatch_fused_wh_back_h2_ext(int c, const int *spatial, int 
     for (long long s = 0; s < p.Neff; s += SB)
     {
         const int nb = (int)((p.Neff - s < SB) ? (p.Neff - s) : SB);
-        const half *xs = x + (size_t)s * p.in;
-        const half *douts = dout + (size_t)s * p.out;
-        half *dxs = dx + (size_t)s * p.in;
+        const E *xs = x + (size_t)s * p.in;
+        const E *douts = dout + (size_t)s * p.out;
+        E *dxs = dx + (size_t)s * p.in;
         dispatch_smem_pipe_h2_ext<Klo, Khi, GVAL, Cc, Chi>(c, spIn, 2, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, sw);
         dispatch_back_h2_accum_ext<Klo, Khi, Cc, Chi>(c, spMid, 2, k, mid, w_h, dmid, dWf_h, douts, nb, stream, Dw1dAxis::H, sh);
         dispatch_back_h2_accum_ext<Klo, Khi, Cc, Chi>(c, spIn, 2, k, xs, w_w, dxs, dWf_w, dmid, nb, stream, Dw1dAxis::W, sw);
     }
     const long long n = (long long)k * c;
     const int nthr = 256, nblk = (int)((n + nthr - 1) / nthr);
-    dw1d_cast_f32_to_h<<<nblk, nthr, 0, stream>>>(dWf_w, dw_w, n);
-    dw1d_cast_f32_to_h<<<nblk, nthr, 0, stream>>>(dWf_h, dw_h, n);
+    dw1d_cast_f32_to<<<nblk, nthr, 0, stream>>>(dWf_w, dw_w, n);
+    dw1d_cast_f32_to<<<nblk, nthr, 0, stream>>>(dWf_h, dw_h, n);
     cudaFreeAsync(mid, stream);
     cudaFreeAsync(dmid, stream);
     cudaFreeAsync(dWf_w, stream);
@@ -463,8 +465,9 @@ static inline void dispatch_fused_wh_back_h2_ext(int c, const int *spatial, int 
 // D<=32, SB=16 at D<=64, SB=4 at D<=128 (matches the original doc-tuned flat default, which was
 // benchmarked around D=128), SB=2 above that -- consistent at both N=16 and N=64, so no batch-size
 // term needed here either (same finding as the f32 side).
-static inline void dispatch_fused_wh_h2_adaptive(int c, int d, int k, const half *x, const half *w_w,
-                                                 const half *w_h, half *out, int N, cudaStream_t stream = 0, bool use_3d = false)
+template <typename E>
+static inline void dispatch_fused_wh_h2_adaptive(int c, int d, int k, const E *x, const E *w_w,
+                                                 const E *w_h, E *out, int N, cudaStream_t stream = 0, bool use_3d = false)
 {
     if (d <= 32)
         dispatch_fused_wh_h2<32>(c, d, k, x, w_w, w_h, out, N, stream, use_3d);
@@ -476,9 +479,10 @@ static inline void dispatch_fused_wh_h2_adaptive(int c, int d, int k, const half
         dispatch_fused_wh_h2<2>(c, d, k, x, w_w, w_h, out, N, stream, use_3d);
 }
 
-static inline void dispatch_fused_wh_back_h2_adaptive(int c, int d, int k, const half *x, const half *w_w,
-                                                      const half *w_h, const half *dout, half *dx,
-                                                      half *dw_w, half *dw_h, int N, cudaStream_t stream = 0, bool use_3d = false)
+template <typename E>
+static inline void dispatch_fused_wh_back_h2_adaptive(int c, int d, int k, const E *x, const E *w_w,
+                                                      const E *w_h, const E *dout, E *dx,
+                                                      E *dw_w, E *dw_h, int N, cudaStream_t stream = 0, bool use_3d = false)
 {
     if (d <= 32)
         dispatch_fused_wh_back_h2<32>(c, d, k, x, w_w, w_h, dout, dx, dw_w, dw_h, N, stream, use_3d);

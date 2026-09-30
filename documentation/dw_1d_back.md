@@ -135,7 +135,7 @@ fp16 working set fits L2 and reports impossible >roofline GB/s).
   (`__half22float2`, `__float22half2_rn`, `__float2half2_rn`, `fmaf`) so the header also compiles
   under the PyTorch ext's `-D__CUDA_NO_HALF_*` flags.
 - **`dW` reduces into an fp32 scratch** `dW[K][C]` (split-K, as f32), down-converted to `half` at
-  the very end by `dw1d_cast_f32_to_h`. `dX` is exact in `half`.
+  the very end by `dw1d_cast_f32_to<E>`. `dX` is exact in `half`.
 - **Kernels:** `dw1d_fused_back_h2` (dX+dW, small K), `dw1d_dW_h2` (atomic, reference),
   `dw1d_dW_h2_r` (register-tiled, **the winner**), `dw1d_dX_h2` (dedicated gather); combined entry
   `dispatch_back_h2`. `CBH = 32` half2-channels covers all 64 real channels (`grid.z = (C/2)/CBH = 1`).

@@ -2,19 +2,25 @@ import torch
 
 from .ops import (
     dw_1d,
+    dw_1d_bf16,
     dw_1d_fused,
+    dw_1d_fused_bf16,
     dw_1d_fused_half,
     dw_1d_half_pipe,
     dw_1d_transposed,
+    dw_1d_transposed_bf16,
     dw_1d_transposed_half,
 )
 
 __all__ = [
     "dw_1d",
+    "dw_1d_bf16",
     "dw_1d_fused",
+    "dw_1d_fused_bf16",
     "dw_1d_fused_half",
     "dw_1d_half_pipe",
     "dw_1d_transposed",
+    "dw_1d_transposed_bf16",
     "dw_1d_transposed_half",
 ]
 __version__ = "0.1.0"
@@ -249,6 +255,89 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         ctx.stride = stride
         ctx.save_for_backward(x, w)
 
+    # ---- bf16 (same kernels as fp16, templated on the 16-bit element type) ----
+    @torch.library.register_fake("flash_depthwise::dw_1d_bf16")
+    def _(x, w, axis, use_3d, stride=1):
+        torch._check(x.dtype == torch.bfloat16)
+        torch._check(w.dtype == torch.bfloat16)
+        torch._check(x.device == w.device)
+        torch._check(axis in (0, 1, 2))
+        return x.new_empty(_dw1d_out_shape(x, axis, use_3d, stride))
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_fused_bf16")
+    def _(x, w_w, w_h, use_3d, stride_w=1, stride_h=1):
+        torch._check(w_w.shape[1] == w_h.shape[1])  # channels match
+        torch._check(x.dtype == torch.bfloat16)
+        torch._check(w_w.dtype == torch.bfloat16)
+        torch._check(w_h.dtype == torch.bfloat16)
+        torch._check(x.device == w_w.device)
+        torch._check(x.device == w_h.device)
+        return x.new_empty(_dw1d_fused_out_shape(x, use_3d, stride_w, stride_h))
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_back_bf16")
+    def _(grad, x, w, axis, use_3d, stride=1):
+        torch._check(grad.dtype == torch.bfloat16)
+        torch._check(x.dtype == torch.bfloat16)
+        torch._check(w.dtype == torch.bfloat16)
+        torch._check(grad.device == x.device)
+        torch._check(x.device == w.device)
+        torch._check(axis in (0, 1, 2))
+        return torch.empty_like(x), torch.empty_like(w)
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_fused_back_bf16")
+    def _(grad, x, w_w, w_h, use_3d, stride_w=1, stride_h=1):
+        torch._check(w_w.shape[1] == w_h.shape[1])  # channels match
+        torch._check(grad.dtype == torch.bfloat16)
+        torch._check(x.dtype == torch.bfloat16)
+        torch._check(w_w.dtype == torch.bfloat16)
+        torch._check(w_h.dtype == torch.bfloat16)
+        torch._check(grad.device == x.device)
+        torch._check(x.device == w_w.device)
+        torch._check(x.device == w_h.device)
+        return torch.empty_like(x), torch.empty_like(w_w), torch.empty_like(w_h)
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_transposed_bf16")
+    def _(x, w, axis, use_3d, stride=1, output_padding=0):
+        torch._check(x.dtype == torch.bfloat16)
+        torch._check(w.dtype == torch.bfloat16)
+        torch._check(x.device == w.device)
+        torch._check(axis in (0, 1, 2))
+        torch._check(0 <= output_padding < stride)
+        return x.new_empty(
+            _dw1d_transposed_out_shape(x, axis, use_3d, stride, output_padding)
+        )
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_transposed_back_bf16")
+    def _(grad, x, w, axis, use_3d, stride=1):
+        torch._check(grad.dtype == torch.bfloat16)
+        torch._check(x.dtype == torch.bfloat16)
+        torch._check(w.dtype == torch.bfloat16)
+        torch._check(grad.device == x.device)
+        torch._check(x.device == w.device)
+        torch._check(axis in (0, 1, 2))
+        return torch.empty_like(x), torch.empty_like(w)
+
+    def _backward_bf16(ctx, grad):
+        x, w = ctx.saved_tensors
+        grad_x, grad_w = torch.ops.flash_depthwise.dw_1d_back_bf16(
+            grad, x, w, ctx.axis, ctx.use_3d, ctx.stride
+        )
+        return grad_x, grad_w, None, None, None
+
+    def _backward_fused_bf16(ctx, grad):
+        x, w_w, w_h = ctx.saved_tensors
+        grad_x, grad_w_w, grad_w_h = torch.ops.flash_depthwise.dw_1d_fused_back_bf16(
+            grad, x, w_w, w_h, ctx.use_3d, ctx.stride_w, ctx.stride_h
+        )
+        return grad_x, grad_w_w, grad_w_h, None, None, None
+
+    def _backward_transposed_bf16(ctx, grad):
+        x, w = ctx.saved_tensors
+        grad_x, grad_w = torch.ops.flash_depthwise.dw_1d_transposed_back_bf16(
+            grad, x, w, ctx.axis, ctx.use_3d, ctx.stride
+        )
+        return grad_x, grad_w, None, None, None, None
+
     torch.library.register_autograd(
         "flash_depthwise::dw_1d", _backward_f32, setup_context=_setup_context
     )
@@ -273,6 +362,19 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
     torch.library.register_autograd(
         "flash_depthwise::dw_1d_transposed_half",
         _backward_transposed_half,
+        setup_context=_setup_context_transposed,
+    )
+    torch.library.register_autograd(
+        "flash_depthwise::dw_1d_bf16", _backward_bf16, setup_context=_setup_context
+    )
+    torch.library.register_autograd(
+        "flash_depthwise::dw_1d_fused_bf16",
+        _backward_fused_bf16,
+        setup_context=_setup_context_fused,
+    )
+    torch.library.register_autograd(
+        "flash_depthwise::dw_1d_transposed_bf16",
+        _backward_transposed_bf16,
         setup_context=_setup_context_transposed,
     )
     setattr(torch.ops.flash_depthwise, _SENTINEL, True)

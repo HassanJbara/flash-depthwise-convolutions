@@ -168,7 +168,24 @@ FAMILIES = [
     ),
 ]
 
-FWD_KEYS = {"fwd_f32", "fwd_h2"}
+
+def _bf16_twin(fam: Family) -> Family:
+    """bf16 twin of an h2 family: own slice files/functions, router overloads the h2 router name."""
+    return Family(
+        key=fam.key.replace("h2", "bf16"),
+        file_prefix=fam.file_prefix.replace("h2", "bf16"),
+        func_prefix=fam.func_prefix.replace("h2", "bf16"),
+        header=fam.header,
+        cwalk=fam.cwalk,
+        cwalk_extra=fam.cwalk_extra,
+        params=[(t.replace("half", "__nv_bfloat16"), n) for t, n in fam.params],
+        mt_name=fam.mt_name,
+    )
+
+
+FAMILIES += [_bf16_twin(f) for f in FAMILIES if f.key.endswith("h2")]
+
+FWD_KEYS = {"fwd_f32", "fwd_h2", "fwd_bf16"}
 
 
 def slice_fn_name(fam: Family, s: int, bucket: int) -> str:
@@ -368,7 +385,10 @@ def main(
         f for f in FAMILIES if f.key.startswith("back_") and f.key.endswith("f32")
     ]
     back_h2 = [
-        f for f in FAMILIES if f.key.startswith("back_") and f.key.endswith("h2")
+        f
+        for f in FAMILIES
+        if f.key.startswith("back_")
+        and (f.key.endswith("h2") or f.key.endswith("bf16"))
     ]
     gen_router_header(fwd, "dw_1d_slices.gen.cuh", config)
     gen_router_header(back_f32, "dw_1d_back_slices_f32.gen.cuh", config)

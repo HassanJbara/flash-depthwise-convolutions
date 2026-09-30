@@ -12,6 +12,34 @@
 #include "../kernels/dw_1d_back.cuh"
 #include "../kernels/fused_dw_1d.cuh"
 
+// 16-bit element type E (half / __nv_bfloat16) -> torch dtype + c10 storage type.
+template <typename E>
+struct Dw1dTorchType;
+template <>
+struct Dw1dTorchType<half>
+{
+    static constexpr auto kType = torch::headeronly::ScalarType::Half;
+    using C10 = c10::Half;
+};
+template <>
+struct Dw1dTorchType<__nv_bfloat16>
+{
+    static constexpr auto kType = torch::headeronly::ScalarType::BFloat16;
+    using C10 = c10::BFloat16;
+};
+
+template <typename E>
+static inline const E *dw1d_cptr(const torch::stable::Tensor &t)
+{
+    return reinterpret_cast<const E *>(t.const_data_ptr<typename Dw1dTorchType<E>::C10>());
+}
+
+template <typename E>
+static inline E *dw1d_mptr(torch::stable::Tensor &t)
+{
+    return reinterpret_cast<E *>(t.mutable_data_ptr<typename Dw1dTorchType<E>::C10>());
+}
+
 // Spatial extents in memory order (2D {H,W}, 3D {Z,H,W}) -- the layout the kernels index with.
 static inline int dw1d_spatial_of(const torch::stable::Tensor &x, bool use_3d, int *sp)
 {
@@ -443,15 +471,16 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_c
     return std::make_tuple(dX, dW);
 }
 
-torch::stable::Tensor dw_1d_cuda_half_pipe(
+template <typename E>
+torch::stable::Tensor dw_1d_cuda_h2(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis = 0,
     const bool use_3d = false,
     const int64_t stride = 1)
 {
-    STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Half);
-    STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Half);
+    STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
     if (use_3d)
@@ -491,9 +520,9 @@ torch::stable::Tensor dw_1d_cuda_half_pipe(
     out_sizes[working_dim] = Dout;
     torch::stable::Tensor out = torch::stable::empty(out_sizes, x_contig.scalar_type(), std::nullopt, x_contig.device());
 
-    const half *x_ptr = reinterpret_cast<const half *>(x_contig.const_data_ptr<c10::Half>());
-    const half *w_ptr = reinterpret_cast<const half *>(w_contig.const_data_ptr<c10::Half>());
-    half *out_ptr = reinterpret_cast<half *>(out.mutable_data_ptr<c10::Half>());
+    const E *x_ptr = dw1d_cptr<E>(x_contig);
+    const E *w_ptr = dw1d_cptr<E>(w_contig);
+    E *out_ptr = dw1d_mptr<E>(out);
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
@@ -501,7 +530,8 @@ torch::stable::Tensor dw_1d_cuda_half_pipe(
     return out;
 }
 
-torch::stable::Tensor dw_1d_fused_half_cuda(
+template <typename E>
+torch::stable::Tensor dw_1d_fused_h2_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w_w,
     const torch::stable::Tensor &w_h,
@@ -509,9 +539,9 @@ torch::stable::Tensor dw_1d_fused_half_cuda(
     const int64_t stride_w = 1,
     const int64_t stride_h = 1)
 {
-    STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Half);
-    STD_TORCH_CHECK(w_w.scalar_type() == torch::headeronly::ScalarType::Half);
-    STD_TORCH_CHECK(w_h.scalar_type() == torch::headeronly::ScalarType::Half);
+    STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(w_w.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(w_h.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w_w.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w_h.device().type() == torch::headeronly::DeviceType::CUDA);
@@ -552,10 +582,10 @@ torch::stable::Tensor dw_1d_fused_half_cuda(
     out_sizes[rank - 1] = Hout;
     torch::stable::Tensor out = torch::stable::empty(out_sizes, x_contig.scalar_type(), std::nullopt, x_contig.device());
 
-    const half *x_ptr = reinterpret_cast<const half *>(x_contig.const_data_ptr<c10::Half>());
-    const half *w_w_ptr = reinterpret_cast<const half *>(w_w_contig.const_data_ptr<c10::Half>());
-    const half *w_h_ptr = reinterpret_cast<const half *>(w_h_contig.const_data_ptr<c10::Half>());
-    half *out_ptr = reinterpret_cast<half *>(out.mutable_data_ptr<c10::Half>());
+    const E *x_ptr = dw1d_cptr<E>(x_contig);
+    const E *w_w_ptr = dw1d_cptr<E>(w_w_contig);
+    const E *w_h_ptr = dw1d_cptr<E>(w_h_contig);
+    E *out_ptr = dw1d_mptr<E>(out);
 
     const int dmax = sp[rank - 1] > sp[rank - 2] ? sp[rank - 1] : sp[rank - 2];
     const int SBsel = (dmax <= 32) ? 32 : (dmax <= 64) ? 16
@@ -568,7 +598,8 @@ torch::stable::Tensor dw_1d_fused_half_cuda(
     return out;
 }
 
-std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> dw_1d_fused_back_half_cuda(
+template <typename E>
+std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> dw_1d_fused_back_h2_cuda(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w_w,
@@ -577,10 +608,10 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     const int64_t stride_w = 1,
     const int64_t stride_h = 1)
 {
-    STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Half);
-    STD_TORCH_CHECK(w_w.scalar_type() == torch::headeronly::ScalarType::Half);
-    STD_TORCH_CHECK(w_h.scalar_type() == torch::headeronly::ScalarType::Half);
-    STD_TORCH_CHECK(grad.scalar_type() == torch::headeronly::ScalarType::Half);
+    STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(w_w.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(w_h.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(grad.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w_w.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w_h.device().type() == torch::headeronly::DeviceType::CUDA);
@@ -608,13 +639,13 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     torch::stable::Tensor dW_w = torch::stable::empty_like(w_w_contig);
     torch::stable::Tensor dW_h = torch::stable::empty_like(w_h_contig);
 
-    const half *x_ptr = reinterpret_cast<const half *>(x_contig.const_data_ptr<c10::Half>());
-    const half *w_w_ptr = reinterpret_cast<const half *>(w_w_contig.const_data_ptr<c10::Half>());
-    const half *w_h_ptr = reinterpret_cast<const half *>(w_h_contig.const_data_ptr<c10::Half>());
-    const half *grad_ptr = reinterpret_cast<const half *>(grad_contig.const_data_ptr<c10::Half>());
-    half *dX_ptr = reinterpret_cast<half *>(dX.mutable_data_ptr<c10::Half>());
-    half *dW_w_ptr = reinterpret_cast<half *>(dW_w.mutable_data_ptr<c10::Half>());
-    half *dW_h_ptr = reinterpret_cast<half *>(dW_h.mutable_data_ptr<c10::Half>());
+    const E *x_ptr = dw1d_cptr<E>(x_contig);
+    const E *w_w_ptr = dw1d_cptr<E>(w_w_contig);
+    const E *w_h_ptr = dw1d_cptr<E>(w_h_contig);
+    const E *grad_ptr = dw1d_cptr<E>(grad_contig);
+    E *dX_ptr = dw1d_mptr<E>(dX);
+    E *dW_w_ptr = dw1d_mptr<E>(dW_w);
+    E *dW_h_ptr = dw1d_mptr<E>(dW_h);
 
     int sp[3];
     const int rank = dw1d_spatial_of(x_contig, use_3d, sp);
@@ -645,7 +676,8 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     return std::make_tuple(dX, dW_w, dW_h);
 }
 
-std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_half(
+template <typename E>
+std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_h2(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
@@ -653,9 +685,9 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_half(
     const bool use_3d = false,
     const int64_t stride = 1)
 {
-    STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Half);
-    STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Half);
-    STD_TORCH_CHECK(grad.scalar_type() == torch::headeronly::ScalarType::Half);
+    STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(grad.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(grad.device().type() == torch::headeronly::DeviceType::CUDA);
@@ -682,11 +714,11 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_half(
     Dw1dAxis dw_axis = (axis == 0) ? Dw1dAxis::W : (axis == 1) ? Dw1dAxis::H
                                                                : Dw1dAxis::Z;
 
-    const half *x_ptr = reinterpret_cast<const half *>(x_contig.const_data_ptr<c10::Half>());
-    const half *w_ptr = reinterpret_cast<const half *>(w_contig.const_data_ptr<c10::Half>());
-    const half *grad_ptr = reinterpret_cast<const half *>(grad_contig.const_data_ptr<c10::Half>());
-    half *dW_ptr = reinterpret_cast<half *>(dW.mutable_data_ptr<c10::Half>());
-    half *dX_ptr = reinterpret_cast<half *>(dX.mutable_data_ptr<c10::Half>());
+    const E *x_ptr = dw1d_cptr<E>(x_contig);
+    const E *w_ptr = dw1d_cptr<E>(w_contig);
+    const E *grad_ptr = dw1d_cptr<E>(grad_contig);
+    E *dW_ptr = dw1d_mptr<E>(dW);
+    E *dX_ptr = dw1d_mptr<E>(dX);
 
     int N = x_contig.size(0);
     int sp[3];
@@ -710,8 +742,9 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_half(
     return std::make_tuple(dX, dW);
 }
 
-// ---- transposed / upsampling, fp16 (mirrors the f32 pair above) ------------------------
-torch::stable::Tensor dw_1d_transposed_half_cuda(
+// ---- transposed / upsampling, 16-bit (mirrors the f32 pair above) ---------------------
+template <typename E>
+torch::stable::Tensor dw_1d_transposed_h2_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis = 0,
@@ -719,8 +752,8 @@ torch::stable::Tensor dw_1d_transposed_half_cuda(
     const int64_t stride = 1,
     const int64_t output_padding = 0)
 {
-    STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Half);
-    STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Half);
+    STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
     if (use_3d)
@@ -767,9 +800,9 @@ torch::stable::Tensor dw_1d_transposed_half_cuda(
     out_sizes[working_dim] = Dfull;
     torch::stable::Tensor out = torch::stable::empty(out_sizes, x_contig.scalar_type(), std::nullopt, x_contig.device());
 
-    const half *x_ptr = reinterpret_cast<const half *>(x_contig.const_data_ptr<c10::Half>());
-    const half *w_ptr = reinterpret_cast<const half *>(w_contig.const_data_ptr<c10::Half>());
-    half *out_ptr = reinterpret_cast<half *>(out.mutable_data_ptr<c10::Half>());
+    const E *x_ptr = dw1d_cptr<E>(x_contig);
+    const E *w_ptr = dw1d_cptr<E>(w_contig);
+    E *out_ptr = dw1d_mptr<E>(out);
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
@@ -777,7 +810,8 @@ torch::stable::Tensor dw_1d_transposed_half_cuda(
     return out;
 }
 
-std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_half_cuda(
+template <typename E>
+std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h2_cuda(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
@@ -785,9 +819,9 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
     const bool use_3d = false,
     const int64_t stride = 1)
 {
-    STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Half);
-    STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Half);
-    STD_TORCH_CHECK(grad.scalar_type() == torch::headeronly::ScalarType::Half);
+    STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(grad.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(grad.device().type() == torch::headeronly::DeviceType::CUDA);
@@ -831,25 +865,25 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
     const int Din = dw1d_stride_dout(Dfull, (int)stride);
     STD_TORCH_CHECK(x_contig.size(working_dim) == Din, "Expected x's working axis to have extent ", Din, " for grad extent ", Dfull, " at stride ", stride, ", but got ", x_contig.size(working_dim));
 
-    const half *x_ptr = reinterpret_cast<const half *>(x_contig.const_data_ptr<c10::Half>());
-    const half *w_ptr = reinterpret_cast<const half *>(w_contig.const_data_ptr<c10::Half>());
-    const half *grad_ptr = reinterpret_cast<const half *>(grad_contig.const_data_ptr<c10::Half>());
-    half *dX_ptr = reinterpret_cast<half *>(dX.mutable_data_ptr<c10::Half>());
-    half *dW_ptr = reinterpret_cast<half *>(dW.mutable_data_ptr<c10::Half>());
+    const E *x_ptr = dw1d_cptr<E>(x_contig);
+    const E *w_ptr = dw1d_cptr<E>(w_contig);
+    const E *grad_ptr = dw1d_cptr<E>(grad_contig);
+    E *dX_ptr = dw1d_mptr<E>(dX);
+    E *dW_ptr = dw1d_mptr<E>(dW);
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     dispatch_smem_pipe_h2_mt_ext(C, sp, rank, K, grad_ptr, w_ptr, dX_ptr, N, stream, dw_axis, (int)stride);
 
-    // The h2 dW reduction must accumulate in fp32 (thousands of split-K partials), so it runs
-    // into a scratch buffer that is down-converted to fp16 at the end.
+    // The 16-bit dW reduction must accumulate in fp32 (thousands of split-K partials), so it runs
+    // into a scratch buffer that is down-converted at the end.
     float *dWf = nullptr;
     cudaMallocAsync(&dWf, (size_t)K * C * sizeof(float), stream);
     cudaMemsetAsync(dWf, 0, (size_t)K * C * sizeof(float), stream);
     dispatch_dW_h2_r_mt_ext(C, sp, rank, K, grad_ptr, x_ptr, dWf, N, stream, dw_axis, (int)stride);
     const long long n = (long long)K * C;
     const int nthr = 256, nblk = (int)((n + nthr - 1) / nthr);
-    dw1d_cast_f32_to_h<<<nblk, nthr, 0, stream>>>(dWf, dW_ptr, n);
+    dw1d_cast_f32_to<<<nblk, nthr, 0, stream>>>(dWf, dW_ptr, n);
     cudaFreeAsync(dWf, stream);
     return std::make_tuple(dX, dW);
 }
@@ -868,20 +902,32 @@ STABLE_TORCH_LIBRARY(flash_depthwise, m)
     m.def("dw_1d_transposed_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
     m.def("dw_1d_transposed_half(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
     m.def("dw_1d_transposed_back_half(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
+    m.def("dw_1d_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> Tensor");
+    m.def("dw_1d_fused_bf16(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> Tensor");
+    m.def("dw_1d_fused_back_bf16(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> (Tensor, Tensor, Tensor)");
+    m.def("dw_1d_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
+    m.def("dw_1d_transposed_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
+    m.def("dw_1d_transposed_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(flash_depthwise, CUDA, m)
 {
     m.impl("dw_1d", TORCH_BOX(&dw_1d_cuda));
-    m.impl("dw_1d_half_pipe", TORCH_BOX(&dw_1d_cuda_half_pipe));
+    m.impl("dw_1d_half_pipe", TORCH_BOX(&dw_1d_cuda_h2<half>));
     m.impl("dw_1d_fused", TORCH_BOX(&dw_1d_fused_cuda));
-    m.impl("dw_1d_fused_half", TORCH_BOX(&dw_1d_fused_half_cuda));
+    m.impl("dw_1d_fused_half", TORCH_BOX(&dw_1d_fused_h2_cuda<half>));
     m.impl("dw_1d_fused_back", TORCH_BOX(&dw_1d_fused_back_cuda));
-    m.impl("dw_1d_fused_back_half", TORCH_BOX(&dw_1d_fused_back_half_cuda));
+    m.impl("dw_1d_fused_back_half", TORCH_BOX(&dw_1d_fused_back_h2_cuda<half>));
     m.impl("dw_1d_back", TORCH_BOX(&dw_1d_back_cuda));
-    m.impl("dw_1d_back_half", TORCH_BOX(&dw_1d_back_cuda_half));
+    m.impl("dw_1d_back_half", TORCH_BOX(&dw_1d_back_cuda_h2<half>));
     m.impl("dw_1d_transposed", TORCH_BOX(&dw_1d_transposed_cuda));
     m.impl("dw_1d_transposed_back", TORCH_BOX(&dw_1d_transposed_back_cuda));
-    m.impl("dw_1d_transposed_half", TORCH_BOX(&dw_1d_transposed_half_cuda));
-    m.impl("dw_1d_transposed_back_half", TORCH_BOX(&dw_1d_transposed_back_half_cuda));
+    m.impl("dw_1d_transposed_half", TORCH_BOX(&dw_1d_transposed_h2_cuda<half>));
+    m.impl("dw_1d_transposed_back_half", TORCH_BOX(&dw_1d_transposed_back_h2_cuda<half>));
+    m.impl("dw_1d_bf16", TORCH_BOX(&dw_1d_cuda_h2<__nv_bfloat16>));
+    m.impl("dw_1d_fused_bf16", TORCH_BOX(&dw_1d_fused_h2_cuda<__nv_bfloat16>));
+    m.impl("dw_1d_fused_back_bf16", TORCH_BOX(&dw_1d_fused_back_h2_cuda<__nv_bfloat16>));
+    m.impl("dw_1d_back_bf16", TORCH_BOX(&dw_1d_back_cuda_h2<__nv_bfloat16>));
+    m.impl("dw_1d_transposed_bf16", TORCH_BOX(&dw_1d_transposed_h2_cuda<__nv_bfloat16>));
+    m.impl("dw_1d_transposed_back_bf16", TORCH_BOX(&dw_1d_transposed_back_h2_cuda<__nv_bfloat16>));
 }

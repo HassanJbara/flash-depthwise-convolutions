@@ -3,33 +3,42 @@ from typing import Literal
 
 import torch
 
-from .ops import dw_1d, dw_1d_fused, dw_1d_fused_half, dw_1d_half_pipe
+from .ops import (
+    dw_1d,
+    dw_1d_bf16,
+    dw_1d_fused,
+    dw_1d_fused_bf16,
+    dw_1d_fused_half,
+    dw_1d_half_pipe,
+)
 
 # require x and w to share this exact dtype.
 _FORWARD_FUNCS = {
     torch.float32: dw_1d,
     torch.float16: dw_1d_half_pipe,
+    torch.bfloat16: dw_1d_bf16,
 }
 _FUSED_FORWARD_FUNCS = {
     torch.float32: dw_1d_fused,
     torch.float16: dw_1d_fused_half,
+    torch.bfloat16: dw_1d_fused_bf16,
 }
 
 
 def _autocast_input(x: torch.Tensor) -> torch.Tensor:
-    if (
-        x.dtype == torch.float32
-        and torch.is_autocast_enabled("cuda")
-        and torch.get_autocast_dtype("cuda") == torch.float16
-    ):
-        return x.to(torch.float16)
+    if x.dtype == torch.float32 and torch.is_autocast_enabled("cuda"):
+        dtype = torch.get_autocast_dtype("cuda")
+        if dtype in (torch.float16, torch.bfloat16):
+            return x.to(dtype)
     return x
 
 
 def _lookup(table, dtype):
     fn = table.get(dtype)
     if fn is None:
-        raise TypeError(f"Unsupported input dtype {dtype}; expected float32 or float16")
+        raise TypeError(
+            f"Unsupported input dtype {dtype}; expected float32, float16 or bfloat16"
+        )
     return fn
 
 

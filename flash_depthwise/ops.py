@@ -84,3 +84,39 @@ def dw_1d_transposed_half(
     return torch.ops.flash_depthwise.dw_1d_transposed_half(
         x, w, axis, use_3d, stride, output_padding
     )
+
+
+def dw_1d_bf16(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    axis: Literal[0, 1, 2] = 0,
+    use_3d: bool = False,
+    stride: int = 1,
+) -> torch.Tensor:
+    return torch.ops.flash_depthwise.dw_1d_bf16(x, w, axis, use_3d, stride)
+
+
+def dw_1d_fused_bf16(
+    x: torch.Tensor,
+    w_w: torch.Tensor,
+    w_h: torch.Tensor,
+    use_3d: bool = False,
+    stride_w: int = 1,
+    stride_h: int = 1,
+) -> torch.Tensor:
+    return torch.ops.flash_depthwise.dw_1d_fused_bf16(
+        x, w_w, w_h, use_3d, stride_w, stride_h
+    )
+
+
+def dw_1d_transposed_bf16(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    axis: Literal[0, 1, 2] = 0,
+    use_3d: bool = False,
+    stride: int = 1,
+    output_padding: int = 0,
+) -> torch.Tensor:
+    return torch.ops.flash_depthwise.dw_1d_transposed_bf16(
+        x, w, axis, use_3d, stride, output_padding
+    )

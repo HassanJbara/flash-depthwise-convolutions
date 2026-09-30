@@ -889,16 +889,19 @@ static inline void dispatch_back_f32_ext(int c, const int *spatial, int rank, in
 // the coarsened variant below for the same reason as dw1d_fused_back_f32_single (see its
 // comment): the coarsened kernel's loop+launch_bounds regress large-K, S=2 codegen even at G==1.
 // The dispatcher only calls this variant when G==1.
-template <int K, int RX, int CB, int DBT, int S, bool TrivialT>
-__global__ void dw1d_fused_back_h2_single(const half *__restrict__ x, const half *__restrict__ w,
-                                          const half *__restrict__ v, float *__restrict__ dW,
-                                          half *__restrict__ dX, int C, int D, int Dout, int Targ)
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT, typename E>
+__global__ void dw1d_fused_back_h2_single(const E *__restrict__ x, const E *__restrict__ w,
+                                          const E *__restrict__ v, float *__restrict__ dW,
+                                          E *__restrict__ dX, int C, int D, int Dout, int Targ)
 {
+    using Tr = Dw1dPair<E>;
+    using P = typename Tr::P;
     constexpr int DB = DBT * RX;
     constexpr int JMAX = (K + S - 1) / S;
     constexpr int VW = (DB - 1 + S - 1) / S + JMAX;
     extern __shared__ float smf[];
-    half2(*sv)[CB] = reinterpret_cast<half2(*)[CB]>(smf); // [VW][CB] v window (dX AND dW)
+    P(*sv)
+    [CB] = reinterpret_cast<P(*)[CB]>(smf); // [VW][CB] v window (dX AND dW)
     // SoA partial (see dw1d_dW_h2_r): float2 would give the dW smem atomics an 8-byte stride -> 2-way
     // bank conflicts (2*ch); separate float planes are bank=ch, conflict-free. Same bytes as float2[K][CB].
     float (*dwx)[CB] = reinterpret_cast<float (*)[CB]>(smf + VW * CB);          // [K][CB]
@@ -919,16 +922,16 @@ __global__ void dw1d_fused_back_h2_single(const half *__restrict__ x, const half
     const long long leadingIdx = line / T;        // W (T=1): folded (n,row); H (T=D): n
     const long long trailingIdx = line % T;       // W (T=1): 0;              H (T=D): col
 
-    const half2 *x2 = reinterpret_cast<const half2 *>(x);
-    const half2 *w2 = reinterpret_cast<const half2 *>(w);
-    const half2 *v2 = reinterpret_cast<const half2 *>(v);
-    half2 *dX2 = reinterpret_cast<half2 *>(dX);
+    const P *x2 = reinterpret_cast<const P *>(x);
+    const P *w2 = reinterpret_cast<const P *>(w);
+    const P *v2 = reinterpret_cast<const P *>(v);
+    P *dX2 = reinterpret_cast<P *>(dX);
 
     const int oposLo = (base + r) / S - (JMAX - 1); // see dw1d_dX_f32's bounds derivation
     for (int s = tx; s < VW; s += blockDim.y)
     {
         const int opos = oposLo + s;
-        sv[s][ch] = (opos >= 0 && opos < Dout) ? v2[((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c] : __float2half2_rn(0.f);
+        sv[s][ch] = (opos >= 0 && opos < Dout) ? v2[((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c] : Tr::zero();
     }
     for (int s = tx; s < K; s += blockDim.y)
     {
@@ -945,7 +948,7 @@ __global__ void dw1d_fused_back_h2_single(const half *__restrict__ x, const half
     {
         acc[rx] = make_float2(0.f, 0.f);
         const int ipos = base + oc0 + rx;
-        xq[rx] = (ipos < D) ? __half22float2(x2[((leadingIdx * D + ipos) * T + trailingIdx) * Ch + c]) : make_float2(0.f, 0.f);
+        xq[rx] = (ipos < D) ? Tr::to_f2(x2[((leadingIdx * D + ipos) * T + trailingIdx) * Ch + c]) : make_float2(0.f, 0.f);
     }
 
 #pragma unroll
@@ -954,13 +957,13 @@ __global__ void dw1d_fused_back_h2_single(const half *__restrict__ x, const half
         if constexpr (S == 1)
         {
             const int kx = j;
-            const float2 wv = __half22float2(w2[(long long)kx * Ch + c]);
+            const float2 wv = Tr::to_f2(w2[(long long)kx * Ch + c]);
             float2 dwsum = make_float2(0.f, 0.f); // batch the RX contributions into one atomicAdd (rq=0 -> shared kx)
 #pragma unroll
             for (int rx = 0; rx < RX; ++rx)
             {
                 const int opos = base + oc0 + rx + r - kx;
-                const float2 vv = __half22float2(sv[opos - oposLo][ch]);
+                const float2 vv = Tr::to_f2(sv[opos - oposLo][ch]);
                 acc[rx].x = fmaf(vv.x, wv.x, acc[rx].x);
                 acc[rx].y = fmaf(vv.y, wv.y, acc[rx].y);
                 dwsum.x = fmaf(vv.x, xq[rx].x, dwsum.x);
@@ -980,8 +983,8 @@ __global__ void dw1d_fused_back_h2_single(const half *__restrict__ x, const half
                 if (kx < K)
                 {
                     const int opos0 = (ipos + r) / S;
-                    const float2 vv = __half22float2(sv[opos0 - j - oposLo][ch]);
-                    const float2 wv = __half22float2(w2[(long long)kx * Ch + c]);
+                    const float2 vv = Tr::to_f2(sv[opos0 - j - oposLo][ch]);
+                    const float2 wv = Tr::to_f2(w2[(long long)kx * Ch + c]);
                     acc[rx].x = fmaf(vv.x, wv.x, acc[rx].x);
                     acc[rx].y = fmaf(vv.y, wv.y, acc[rx].y);
                     atomicAdd(&dwx[kx][ch], vv.x * xq[rx].x); // no cross-rx kx sharing possible here
@@ -996,7 +999,7 @@ __global__ void dw1d_fused_back_h2_single(const half *__restrict__ x, const half
     {
 #pragma unroll
         for (int rx = 0; rx < RX; ++rx)
-            dX2[((leadingIdx * D + (base + oc0 + rx)) * T + trailingIdx) * Ch + c] = __float22half2_rn(acc[rx]);
+            dX2[((leadingIdx * D + (base + oc0 + rx)) * T + trailingIdx) * Ch + c] = Tr::from_f2(acc[rx]);
     }
     else
     {
@@ -1005,7 +1008,7 @@ __global__ void dw1d_fused_back_h2_single(const half *__restrict__ x, const half
         {
             const int ipos = base + oc0 + rx;
             if (ipos < D)
-                dX2[((leadingIdx * D + ipos) * T + trailingIdx) * Ch + c] = __float22half2_rn(acc[rx]);
+                dX2[((leadingIdx * D + ipos) * T + trailingIdx) * Ch + c] = Tr::from_f2(acc[rx]);
         }
     }
     __syncthreads(); // all threads' dwx/dwy atomicAdds above must land before the flush reads them
@@ -1023,18 +1026,21 @@ __global__ void dw1d_fused_back_h2_single(const half *__restrict__ x, const half
 // __launch_bounds__ reasoning as the f32 kernel applies (see its comment) -- strict cap only at
 // the large CB*DBT=512 case, permissive elsewhere; in practice dead code today since G>1 only
 // launches at small CB*DBT.
-template <int K, int RX, int CB, int DBT, int S, bool TrivialT>
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT, typename E>
 __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
-    __global__ void dw1d_fused_back_h2(const half *__restrict__ x, const half *__restrict__ w,
-                                       const half *__restrict__ v, float *__restrict__ dW,
-                                       half *__restrict__ dX, int C, int D, int Dout, int Targ,
+    __global__ void dw1d_fused_back_h2(const E *__restrict__ x, const E *__restrict__ w,
+                                       const E *__restrict__ v, float *__restrict__ dW,
+                                       E *__restrict__ dX, int C, int D, int Dout, int Targ,
                                        long long NLines, int G)
 {
+    using Tr = Dw1dPair<E>;
+    using P = typename Tr::P;
     constexpr int DB = DBT * RX;
     constexpr int JMAX = (K + S - 1) / S;
     constexpr int VW = (DB - 1 + S - 1) / S + JMAX;
     extern __shared__ float smf[];
-    half2(*sv)[CB] = reinterpret_cast<half2(*)[CB]>(smf); // [VW][CB] v window (dX AND dW)
+    P(*sv)
+    [CB] = reinterpret_cast<P(*)[CB]>(smf); // [VW][CB] v window (dX AND dW)
     // SoA partial (see dw1d_dW_h2_r): float2 would give the dW smem atomics an 8-byte stride -> 2-way
     // bank conflicts (2*ch); separate float planes are bank=ch, conflict-free. Same bytes as float2[K][CB].
     float (*dwx)[CB] = reinterpret_cast<float (*)[CB]>(smf + VW * CB);          // [K][CB] (accumulated across this block's G lines)
@@ -1055,10 +1061,10 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
     const int oc0 = tx * RX;
     const int oposLo = (base + r) / S - (JMAX - 1); // see dw1d_dX_f32's bounds derivation
 
-    const half2 *x2 = reinterpret_cast<const half2 *>(x);
-    const half2 *w2 = reinterpret_cast<const half2 *>(w);
-    const half2 *v2 = reinterpret_cast<const half2 *>(v);
-    half2 *dX2 = reinterpret_cast<half2 *>(dX);
+    const P *x2 = reinterpret_cast<const P *>(x);
+    const P *w2 = reinterpret_cast<const P *>(w);
+    const P *v2 = reinterpret_cast<const P *>(v);
+    P *dX2 = reinterpret_cast<P *>(dX);
 
     for (int s = tx; s < K; s += blockDim.y)
     {
@@ -1076,7 +1082,7 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
         for (int s = tx; s < VW; s += blockDim.y)
         {
             const int opos = oposLo + s;
-            sv[s][ch] = (lineValid && opos >= 0 && opos < Dout) ? v2[((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c] : __float2half2_rn(0.f);
+            sv[s][ch] = (lineValid && opos >= 0 && opos < Dout) ? v2[((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c] : Tr::zero();
         }
         __syncthreads(); // RAW for sv (+ dwx/dwy zero on g==0); also the WAR barrier for the PREVIOUS g's sv reads
 
@@ -1087,7 +1093,7 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
         {
             acc[rx] = make_float2(0.f, 0.f);
             const int ipos = base + oc0 + rx;
-            xq[rx] = (lineValid && ipos < D) ? __half22float2(x2[((leadingIdx * D + ipos) * T + trailingIdx) * Ch + c]) : make_float2(0.f, 0.f);
+            xq[rx] = (lineValid && ipos < D) ? Tr::to_f2(x2[((leadingIdx * D + ipos) * T + trailingIdx) * Ch + c]) : make_float2(0.f, 0.f);
         }
 
 #pragma unroll
@@ -1096,13 +1102,13 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
             if constexpr (S == 1)
             {
                 const int kx = j;
-                const float2 wv = __half22float2(w2[(long long)kx * Ch + c]);
+                const float2 wv = Tr::to_f2(w2[(long long)kx * Ch + c]);
                 float2 dwsum = make_float2(0.f, 0.f); // batch the RX contributions into one atomicAdd (rq=0 -> shared kx)
 #pragma unroll
                 for (int rx = 0; rx < RX; ++rx)
                 {
                     const int opos = base + oc0 + rx + r - kx;
-                    const float2 vv = __half22float2(sv[opos - oposLo][ch]);
+                    const float2 vv = Tr::to_f2(sv[opos - oposLo][ch]);
                     acc[rx].x = fmaf(vv.x, wv.x, acc[rx].x);
                     acc[rx].y = fmaf(vv.y, wv.y, acc[rx].y);
                     dwsum.x = fmaf(vv.x, xq[rx].x, dwsum.x);
@@ -1122,8 +1128,8 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
                     if (kx < K)
                     {
                         const int opos0 = (ipos + r) / S;
-                        const float2 vv = __half22float2(sv[opos0 - j - oposLo][ch]);
-                        const float2 wv = __half22float2(w2[(long long)kx * Ch + c]);
+                        const float2 vv = Tr::to_f2(sv[opos0 - j - oposLo][ch]);
+                        const float2 wv = Tr::to_f2(w2[(long long)kx * Ch + c]);
                         acc[rx].x = fmaf(vv.x, wv.x, acc[rx].x);
                         acc[rx].y = fmaf(vv.y, wv.y, acc[rx].y);
                         atomicAdd(&dwx[kx][ch], vv.x * xq[rx].x); // no cross-rx kx sharing possible here
@@ -1140,7 +1146,7 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
             {
 #pragma unroll
                 for (int rx = 0; rx < RX; ++rx)
-                    dX2[((leadingIdx * D + (base + oc0 + rx)) * T + trailingIdx) * Ch + c] = __float22half2_rn(acc[rx]);
+                    dX2[((leadingIdx * D + (base + oc0 + rx)) * T + trailingIdx) * Ch + c] = Tr::from_f2(acc[rx]);
             }
             else
             {
@@ -1149,7 +1155,7 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
                 {
                     const int ipos = base + oc0 + rx;
                     if (ipos < D)
-                        dX2[((leadingIdx * D + ipos) * T + trailingIdx) * Ch + c] = __float22half2_rn(acc[rx]);
+                        dX2[((leadingIdx * D + ipos) * T + trailingIdx) * Ch + c] = Tr::from_f2(acc[rx]);
                 }
             }
         }
@@ -1169,17 +1175,21 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
 // (as float2, converted from the half2 smem) and reuse across the chunk's KC taps, so
 // shared LOADS drop from K*RX to (K/KC)*(RX+KC-1). The rolling [KC][CB] SoA partial (see below)
 // keeps smem small; v stays register-cached; the window index is clamped to SW-1.
-template <int K, int RX, int CB, int DBT, int KC, int S, bool TrivialT>
+template <int K, int RX, int CB, int DBT, int KC, int S, bool TrivialT, typename E>
 __launch_bounds__(CB *DBT, 2) // guarantee >=2 blocks/SM (cap regs to 65536/(512*2)=64): the staged xr[]
-    __global__ void dw1d_dW_h2_r(const half *__restrict__ x, const half *__restrict__ v,
+    __global__ void dw1d_dW_h2_r(const E *__restrict__ x, const E *__restrict__ v,
                                  float *__restrict__ dW, int C, int D, int Dout, int Targ)
 {
+    using Tr = Dw1dPair<E>;
+    using P = typename Tr::P;
     constexpr int DB = DBT * RX;
     constexpr int SW = (DB - 1) * S + K;
     constexpr int XRLEN = (RX - 1) * S + KC; // see dw1d_dW_f32_r for the derivation
     extern __shared__ float smd[];
-    half2(*xw)[CB] = reinterpret_cast<half2(*)[CB]>(smd);            // [SW][CB]
-    half2(*vc2)[CB] = reinterpret_cast<half2(*)[CB]>(smd + SW * CB); // [DB][CB]
+    P(*xw)
+    [CB] = reinterpret_cast<P(*)[CB]>(smd); // [SW][CB]
+    P(*vc2)
+    [CB] = reinterpret_cast<P(*)[CB]>(smd + SW * CB); // [DB][CB]
     // dW partial as struct-of-arrays (two float planes) rather than float2: the interleaved float2
     // gives every flush read/atomic an 8-byte stride -> banks 2*ch -> 2-way conflicts; separate float
     // planes are bank=ch (conflict-free). Same byte footprint (2*KC*CB float == KC*CB float2).
@@ -1201,18 +1211,18 @@ __launch_bounds__(CB *DBT, 2) // guarantee >=2 blocks/SM (cap regs to 65536/(512
     const long long leadingIdx = line / T;
     const long long trailingIdx = line % T;
 
-    const half2 *x2 = reinterpret_cast<const half2 *>(x);
-    const half2 *v2 = reinterpret_cast<const half2 *>(v);
+    const P *x2 = reinterpret_cast<const P *>(x);
+    const P *v2 = reinterpret_cast<const P *>(v);
 
     for (int s = tx; s < SW; s += blockDim.y)
     {
         const int gcol = base * S + s - r; // input (D-space) position
-        xw[s][ch] = (gcol >= 0 && gcol < D) ? x2[((leadingIdx * D + gcol) * T + trailingIdx) * Ch + c] : __float2half2_rn(0.f);
+        xw[s][ch] = (gcol >= 0 && gcol < D) ? x2[((leadingIdx * D + gcol) * T + trailingIdx) * Ch + c] : Tr::zero();
     }
     for (int s = tx; s < DB; s += blockDim.y)
     {
         const int gcol = base + s; // output (Dout-space) position -- v lives in Dout-space, no *S
-        vc2[s][ch] = (gcol < Dout) ? v2[((leadingIdx * Dout + gcol) * T + trailingIdx) * Ch + c] : __float2half2_rn(0.f);
+        vc2[s][ch] = (gcol < Dout) ? v2[((leadingIdx * Dout + gcol) * T + trailingIdx) * Ch + c] : Tr::zero();
     }
     __syncthreads();
 
@@ -1220,7 +1230,7 @@ __launch_bounds__(CB *DBT, 2) // guarantee >=2 blocks/SM (cap regs to 65536/(512
     float2 vreg[RX];
 #pragma unroll
     for (int rx = 0; rx < RX; ++rx)
-        vreg[rx] = __half22float2(vc2[oc0 + rx][ch]);
+        vreg[rx] = Tr::to_f2(vc2[oc0 + rx][ch]);
 
     for (int s = tx; s < KC; s += blockDim.y)
     {
@@ -1236,7 +1246,7 @@ __launch_bounds__(CB *DBT, 2) // guarantee >=2 blocks/SM (cap regs to 65536/(512
         for (int t = 0; t < XRLEN; ++t)
         {
             const int idx = oc0 * S + kc0 + t;
-            xr[t] = __half22float2(xw[idx < SW ? idx : SW - 1][ch]); // clamp: trailing lanes feed unused kx>=K
+            xr[t] = Tr::to_f2(xw[idx < SW ? idx : SW - 1][ch]); // clamp: trailing lanes feed unused kx>=K
         }
 #pragma unroll
         for (int j = 0; j < KC; ++j)
@@ -1269,9 +1279,9 @@ __launch_bounds__(CB *DBT, 2) // guarantee >=2 blocks/SM (cap regs to 65536/(512
 
 // ---- launch dispatch (templated on <C,D,RX[,KC]>, runtime K walk; mirrors the f32 side) --
 
-template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX>
-static void dispatch_fused_back_h2(int k, const half *x, const half *w, const half *v,
-                                   float *dW, half *dX, Dw1dExtents e, cudaStream_t stream = 0,
+template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E>
+static void dispatch_fused_back_h2(int k, const E *x, const E *w, const E *v,
+                                   float *dW, E *dX, Dw1dExtents e, cudaStream_t stream = 0,
                                    Dw1dAxis axis = Dw1dAxis::W)
 {
     if constexpr (K <= Khi)
@@ -1286,7 +1296,7 @@ static void dispatch_fused_back_h2(int k, const half *x, const half *w, const ha
             const int D = e.dwork, Dout = e.dout;
             const int G = dw1d_back_g_for(D);
             dim3 b(CBH, DBF);
-            const size_t smem = (size_t)(VW * CBH) * sizeof(half2) + (size_t)(K * CBH) * sizeof(float2);
+            const size_t smem = (size_t)(VW * CBH) * sizeof(typename Dw1dPair<E>::P) + (size_t)(K * CBH) * sizeof(float2);
             // G==1 routes to the untouched single-line kernel; also for K>=35,S!=1 even at G>1 --
             // see the f32 dispatcher's twin comment (same measured regression corner).
             if (G == 1 || (K >= 35 && S != 1))
@@ -1294,30 +1304,30 @@ static void dispatch_fused_back_h2(int k, const half *x, const half *w, const ha
                 dim3 gs((unsigned)e.lines, (D + DB - 1) / DB, (C / 2) / CBH);
                 if (e.t == 1)
                 {
-                    cudaFuncSetAttribute(dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, true>,
+                    cudaFuncSetAttribute(dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, true, E>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                    dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, true><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                    dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, true, E><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
                 }
                 else
                 {
-                    cudaFuncSetAttribute(dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, false>,
+                    cudaFuncSetAttribute(dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, false, E>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                    dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, false><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                    dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, false, E><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
                 }
                 return;
             }
             dim3 g((unsigned)((e.lines + G - 1) / G), (D + DB - 1) / DB, (C / 2) / CBH);
             if (e.t == 1)
             {
-                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, S, true>,
+                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, S, true, E>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_h2<K, RX, CBH, DBF, S, true><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G);
+                dw1d_fused_back_h2<K, RX, CBH, DBF, S, true, E><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, S, false>,
+                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, S, false, E>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_h2<K, RX, CBH, DBF, S, false><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G);
+                dw1d_fused_back_h2<K, RX, CBH, DBF, S, false, E><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G);
             }
         }
         else
@@ -1325,8 +1335,8 @@ static void dispatch_fused_back_h2(int k, const half *x, const half *w, const ha
     }
 }
 
-template <int C, int DBF, int S, int KC = 16, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX>
-static void dispatch_dW_h2_r(int k, const half *x, const half *v, float *dW, Dw1dExtents e, cudaStream_t stream = 0,
+template <int C, int DBF, int S, int KC = 16, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E>
+static void dispatch_dW_h2_r(int k, const E *x, const E *v, float *dW, Dw1dExtents e, cudaStream_t stream = 0,
                              Dw1dAxis axis = Dw1dAxis::W)
 {
     if constexpr (K <= Khi)
@@ -1344,7 +1354,7 @@ static void dispatch_dW_h2_r(int k, const half *x, const half *v, float *dW, Dw1
             // fit ~2x under the ~100KB/SM) and registers (the float2 xr[] staging grows with KC; for
             // RX=8 on sm_89, KC>10 spills past the 64-reg/thread 2-block ceiling into 1 block). Take
             // the smaller cap; large K is smem-bound (KC shrinks), mid/small K is register-bound (KC=10).
-            constexpr int winB = (int)((SW + DB) * CBH * sizeof(half2));
+            constexpr int winB = (int)((SW + DB) * CBH * sizeof(typename Dw1dPair<E>::P));
             constexpr int budget = 50176; // per-block smem target for a 2-block SM (~100KB minus reserve)
             constexpr int KCsmem = (budget - winB) / (int)(CBH * sizeof(float2));
             constexpr int KCreg = 10; // register-driven 2-block cap for xr[] (RX=8)
@@ -1355,18 +1365,18 @@ static void dispatch_dW_h2_r(int k, const half *x, const half *v, float *dW, Dw1
             dim3 b(CBH, DBF);
             // grid.y from Dout, not D: blockIdx.y is a Dout-space index (see dw1d_dW_f32_r).
             dim3 g((unsigned)e.lines, (Dout + DB - 1) / DB, (C / 2) / CBH);
-            const size_t smem = (size_t)((SW + DB) * CBH) * sizeof(half2) + (size_t)(KCc * CBH) * sizeof(float2);
+            const size_t smem = (size_t)((SW + DB) * CBH) * sizeof(typename Dw1dPair<E>::P) + (size_t)(KCc * CBH) * sizeof(float2);
             if (e.t == 1)
             {
-                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, true>,
+                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, true, E>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, true><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
+                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, true, E><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, false>,
+                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, false, E>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, false><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
+                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, false, E><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
             }
         }
         else
@@ -1375,17 +1385,19 @@ static void dispatch_dW_h2_r(int k, const half *x, const half *v, float *dW, Dw1
 }
 
 // ---- dX, dedicated gather kernel, h2 (see dw1d_dX_f32 for the derivation) ---------------
-template <int K, int RX, int CB, int DBT, int S, bool TrivialT>
-__global__ void dw1d_dX_h2(const half *__restrict__ w, const half *__restrict__ v,
-                           half *__restrict__ dX, int C, int D, int Dout, int Targ)
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT, typename E>
+__global__ void dw1d_dX_h2(const E *__restrict__ w, const E *__restrict__ v,
+                           E *__restrict__ dX, int C, int D, int Dout, int Targ)
 {
+    using Tr = Dw1dPair<E>;
+    using P = typename Tr::P;
     constexpr int DB = DBT * RX;
     constexpr int JMAX = (K + S - 1) / S;
     constexpr int VW = (DB - 1 + S - 1) / S + JMAX;
-    static_assert((long long)VW * CB * (long long)sizeof(half2) <= 48LL * 1024LL,
+    static_assert((long long)VW * CB * (long long)sizeof(P) <= 48LL * 1024LL,
                   "dw1d_dX_h2: static smem exceeds the 48KB default budget for this "
                   "(K,S,RX,DBT,C) combo -- reduce DBT/RX or switch to dynamic smem opt-in");
-    __shared__ half2 sv[VW][CB];
+    __shared__ P sv[VW][CB];
 
     long long T;
     if constexpr (TrivialT)
@@ -1402,15 +1414,15 @@ __global__ void dw1d_dX_h2(const half *__restrict__ w, const half *__restrict__ 
     const long long leadingIdx = line / T;
     const long long trailingIdx = line % T;
 
-    const half2 *w2 = reinterpret_cast<const half2 *>(w);
-    const half2 *v2 = reinterpret_cast<const half2 *>(v);
-    half2 *dX2 = reinterpret_cast<half2 *>(dX);
+    const P *w2 = reinterpret_cast<const P *>(w);
+    const P *v2 = reinterpret_cast<const P *>(v);
+    P *dX2 = reinterpret_cast<P *>(dX);
 
     const int oposLo = (base + r) / S - (JMAX - 1); // see dw1d_dX_f32 for the bounds proof
     for (int s = tx; s < VW; s += blockDim.y)
     {
         const int opos = oposLo + s;
-        sv[s][ch] = (opos >= 0 && opos < Dout) ? v2[((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c] : __float2half2_rn(0.f);
+        sv[s][ch] = (opos >= 0 && opos < Dout) ? v2[((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c] : Tr::zero();
     }
     __syncthreads();
 
@@ -1426,12 +1438,12 @@ __global__ void dw1d_dX_h2(const half *__restrict__ w, const half *__restrict__ 
         if constexpr (S == 1)
         {
             const int kx = j;
-            const float2 wv = __half22float2(w2[(long long)kx * Ch + c]);
+            const float2 wv = Tr::to_f2(w2[(long long)kx * Ch + c]);
 #pragma unroll
             for (int rx = 0; rx < RX; ++rx)
             {
                 const int opos = base + oc0 + rx + r - kx;
-                const float2 vv = __half22float2(sv[opos - oposLo][ch]);
+                const float2 vv = Tr::to_f2(sv[opos - oposLo][ch]);
                 acc[rx].x = fmaf(vv.x, wv.x, acc[rx].x);
                 acc[rx].y = fmaf(vv.y, wv.y, acc[rx].y);
             }
@@ -1447,8 +1459,8 @@ __global__ void dw1d_dX_h2(const half *__restrict__ w, const half *__restrict__ 
                 if (kx < K)
                 {
                     const int opos0 = (ipos + r) / S;
-                    const float2 vv = __half22float2(sv[opos0 - j - oposLo][ch]);
-                    const float2 wv = __half22float2(w2[(long long)kx * Ch + c]);
+                    const float2 vv = Tr::to_f2(sv[opos0 - j - oposLo][ch]);
+                    const float2 wv = Tr::to_f2(w2[(long long)kx * Ch + c]);
                     acc[rx].x = fmaf(vv.x, wv.x, acc[rx].x);
                     acc[rx].y = fmaf(vv.y, wv.y, acc[rx].y);
                 }
@@ -1460,7 +1472,7 @@ __global__ void dw1d_dX_h2(const half *__restrict__ w, const half *__restrict__ 
     {
 #pragma unroll
         for (int rx = 0; rx < RX; ++rx)
-            dX2[((leadingIdx * D + (base + oc0 + rx)) * T + trailingIdx) * Ch + c] = __float22half2_rn(acc[rx]);
+            dX2[((leadingIdx * D + (base + oc0 + rx)) * T + trailingIdx) * Ch + c] = Tr::from_f2(acc[rx]);
     }
     else
     {
@@ -1469,13 +1481,13 @@ __global__ void dw1d_dX_h2(const half *__restrict__ w, const half *__restrict__ 
         {
             const int ipos = base + oc0 + rx;
             if (ipos < D)
-                dX2[((leadingIdx * D + ipos) * T + trailingIdx) * Ch + c] = __float22half2_rn(acc[rx]);
+                dX2[((leadingIdx * D + ipos) * T + trailingIdx) * Ch + c] = Tr::from_f2(acc[rx]);
         }
     }
 }
 
-template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX>
-static void dispatch_dX_h2(int k, const half *w, const half *v, half *dX, Dw1dExtents e,
+template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E>
+static void dispatch_dX_h2(int k, const E *w, const E *v, E *dX, Dw1dExtents e,
                            cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
 {
     if constexpr (K <= Khi)
@@ -1489,17 +1501,17 @@ static void dispatch_dX_h2(int k, const half *w, const half *v, half *dX, Dw1dEx
             dim3 b(CBH, DBF);
             dim3 g((unsigned)e.lines, (D + DB - 1) / DB, (C / 2) / CBH);
             if (e.t == 1)
-                dw1d_dX_h2<K, RX, CBH, DBF, S, true><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
+                dw1d_dX_h2<K, RX, CBH, DBF, S, true, E><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
             else
-                dw1d_dX_h2<K, RX, CBH, DBF, S, false><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
+                dw1d_dX_h2<K, RX, CBH, DBF, S, false, E><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
         }
         else
             dispatch_dX_h2<C, DBF, S, K + 2, Khi>(k, w, v, dX, e, stream, axis);
     }
 }
 
-template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX>
-static void dispatch_dX_h2_c(int dbf, int k, const half *w, const half *v, half *dX, Dw1dExtents e,
+template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, typename E>
+static void dispatch_dX_h2_c(int dbf, int k, const E *w, const E *v, E *dX, Dw1dExtents e,
                              cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
 {
     if constexpr (DBF <= DBFhi)
@@ -1512,8 +1524,8 @@ static void dispatch_dX_h2_c(int dbf, int k, const half *w, const half *v, half 
 }
 
 // Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
-template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
-static void dispatch_dX_h2_cwalk_ext(int c, int k, const half *w, const half *v, half *dX,
+template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
+static void dispatch_dX_h2_cwalk_ext(int c, int k, const E *w, const E *v, E *dX,
                                      Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
 {
     if constexpr (C <= Chi)
@@ -1530,9 +1542,9 @@ static void dispatch_dX_h2_cwalk_ext(int c, int k, const half *w, const half *v,
 }
 
 // Any-shape entry; spatial[] convention as in dispatch_smem_f32_ext (dw_1d.cuh).
-template <int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
-static void dispatch_dX_h2_ext(int c, const int *spatial, int rank, int k, const half *w, const half *v,
-                               half *dX, int N, cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1)
+template <int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
+static void dispatch_dX_h2_ext(int c, const int *spatial, int rank, int k, const E *w, const E *v,
+                               E *dX, int N, cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1)
 {
     const Dw1dExtents e = dw1d_extents(spatial, rank, (int)axis, s, N);
     if (s == 1)
@@ -1551,9 +1563,9 @@ static void dispatch_dX_h2_ext(int c, const int *spatial, int rank, int k, const
 // exactly like dispatch_{fused_back_f32,dW_f32_r}_rt on the f32 side.
 
 // -- fused (dX + dW in one pass) -- (walk DBF, D runtime; mirrors the f32 backward side)
-template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX>
-static void dispatch_fused_back_h2_c(int dbf, int k, const half *x, const half *w, const half *v,
-                                     float *dW, half *dX, Dw1dExtents e, cudaStream_t stream = 0,
+template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, typename E>
+static void dispatch_fused_back_h2_c(int dbf, int k, const E *x, const E *w, const E *v,
+                                     float *dW, E *dX, Dw1dExtents e, cudaStream_t stream = 0,
                                      Dw1dAxis axis = Dw1dAxis::W)
 {
     if constexpr (DBF <= DBFhi)
@@ -1566,9 +1578,9 @@ static void dispatch_fused_back_h2_c(int dbf, int k, const half *x, const half *
 }
 
 // Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
-template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
-static void dispatch_fused_back_h2_cwalk_ext(int c, int k, const half *x, const half *w, const half *v,
-                                             float *dW, half *dX, Dw1dExtents e, cudaStream_t stream,
+template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
+static void dispatch_fused_back_h2_cwalk_ext(int c, int k, const E *x, const E *w, const E *v,
+                                             float *dW, E *dX, Dw1dExtents e, cudaStream_t stream,
                                              Dw1dAxis axis)
 {
     if constexpr (C <= Chi)
@@ -1585,9 +1597,9 @@ static void dispatch_fused_back_h2_cwalk_ext(int c, int k, const half *x, const 
 }
 
 // Any-shape entry; spatial[] convention as in dispatch_smem_f32_ext (dw_1d.cuh).
-template <int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
-static void dispatch_fused_back_h2_ext(int c, const int *spatial, int rank, int k, const half *x,
-                                       const half *w, const half *v, float *dW, half *dX, int N,
+template <int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
+static void dispatch_fused_back_h2_ext(int c, const int *spatial, int rank, int k, const E *x,
+                                       const E *w, const E *v, float *dW, E *dX, int N,
                                        cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1)
 {
     const Dw1dExtents e = dw1d_extents(spatial, rank, (int)axis, s, N);
@@ -1602,8 +1614,8 @@ static void dispatch_fused_back_h2_ext(int c, const int *spatial, int rank, int 
 }
 
 // -- register-tiled split-K dW (adaptive KC baked into the K-walk) --
-template <int C, int Klo, int Khi, int S, int KC = 16, int DBF = 1, int DBFhi = TX>
-static void dispatch_dW_h2_r_c(int dbf, int k, const half *x, const half *v, float *dW, Dw1dExtents e, cudaStream_t stream = 0,
+template <int C, int Klo, int Khi, int S, int KC = 16, int DBF = 1, int DBFhi = TX, typename E>
+static void dispatch_dW_h2_r_c(int dbf, int k, const E *x, const E *v, float *dW, Dw1dExtents e, cudaStream_t stream = 0,
                                Dw1dAxis axis = Dw1dAxis::W)
 {
     if constexpr (DBF <= DBFhi)
@@ -1616,8 +1628,8 @@ static void dispatch_dW_h2_r_c(int dbf, int k, const half *x, const half *v, flo
 }
 
 // Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
-template <int Klo, int Khi, int S, int KC, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
-static void dispatch_dW_h2_r_cwalk_ext(int c, int k, const half *x, const half *v, float *dW,
+template <int Klo, int Khi, int S, int KC, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
+static void dispatch_dW_h2_r_cwalk_ext(int c, int k, const E *x, const E *v, float *dW,
                                        Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
 {
     if constexpr (C <= Chi)
@@ -1633,8 +1645,8 @@ static void dispatch_dW_h2_r_cwalk_ext(int c, int k, const half *x, const half *
 }
 
 // Any-shape entry; spatial[] convention as in dispatch_smem_f32_ext (dw_1d.cuh).
-template <int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int KC = 16, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
-static void dispatch_dW_h2_r_ext(int c, const int *spatial, int rank, int k, const half *x, const half *v,
+template <int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int KC = 16, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
+static void dispatch_dW_h2_r_ext(int c, const int *spatial, int rank, int k, const E *x, const E *v,
                                  float *dW, int N, cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1)
 {
     const Dw1dExtents e = dw1d_extents(spatial, rank, (int)axis, s, N);
@@ -1649,11 +1661,12 @@ static void dispatch_dW_h2_r_ext(int c, const int *spatial, int rank, int k, con
 }
 
 // ---- combined h2 backward: envelope by K, fp32-scratch dW then down-convert -------
-static __global__ void dw1d_cast_f32_to_h(const float *__restrict__ src, half *__restrict__ dst, long long n)
+template <typename E>
+static __global__ void dw1d_cast_f32_to(const float *__restrict__ src, E *__restrict__ dst, long long n)
 {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n)
-        dst[i] = __float2half_rn(src[i]);
+        dst[i] = Dw1dPair<E>::from_f(src[i]);
 }
 
 #ifndef DW1D_BACK_H2_FUSED_KHI
@@ -1672,8 +1685,9 @@ static __global__ void dw1d_cast_f32_to_h(const float *__restrict__ src, half *_
 // allocate/zero/cast dWf. Envelope by K (fused dX+dW for small K, else separate), as f32. Shared by
 // the standalone wrapper dispatch_back_h2_mt (which owns dWf and casts it to fp16 dW) and the fused
 // W->H backward (which owns per-tap-set fp32 accumulators across slabs and casts once at the end).
-static inline void dispatch_back_h2_accum(int c, int d, int k, const half *x, const half *w,
-                                          half *dX, float *dWf, const half *v, int N, cudaStream_t stream = 0,
+template <typename E>
+static inline void dispatch_back_h2_accum(int c, int d, int k, const E *x, const E *w,
+                                          E *dX, float *dWf, const E *v, int N, cudaStream_t stream = 0,
                                           Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false, int s = 1)
 {
     if (k <= DW1D_BACK_H2_FUSED_KHI)
@@ -1688,8 +1702,9 @@ static inline void dispatch_back_h2_accum(int c, int d, int k, const half *x, co
 }
 
 // Any-shape twin of dispatch_back_h2_accum, still on the SLICE routers.
-static inline void dispatch_back_h2_accum_shaped(int c, const int *spatial, int rank, int k, const half *x,
-                                                 const half *w, half *dX, float *dWf, const half *v, int N,
+template <typename E>
+static inline void dispatch_back_h2_accum_shaped(int c, const int *spatial, int rank, int k, const E *x,
+                                                 const E *w, E *dX, float *dWf, const E *v, int N,
                                                  cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1)
 {
     if (k <= DW1D_BACK_H2_FUSED_KHI)
@@ -1704,9 +1719,9 @@ static inline void dispatch_back_h2_accum_shaped(int c, const int *spatial, int 
 }
 
 // Any-shape twin of dispatch_back_h2_accum, on the header-only _ext entries (no slices).
-template <int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int Cc = DW1D_C_STEP, int Chi = DW1D_C_MAX>
-static inline void dispatch_back_h2_accum_ext(int c, const int *spatial, int rank, int k, const half *x,
-                                              const half *w, half *dX, float *dWf, const half *v, int N,
+template <int Klo = DW1D_K_MIN, int Khi = DW1D_K_MAX, int Cc = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
+static inline void dispatch_back_h2_accum_ext(int c, const int *spatial, int rank, int k, const E *x,
+                                              const E *w, E *dX, float *dWf, const E *v, int N,
                                               cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1)
 {
     if (k <= DW1D_BACK_H2_FUSED_KHI)
@@ -1724,8 +1739,9 @@ static inline void dispatch_back_h2_accum_ext(int c, const int *spatial, int ran
 // dW) from half x, w and upstream grad v, taking only the runtime shape (c,d,k). Uses the
 // slice routers above so the template tree is split across TUs. The dW split-K reduction runs
 // into an fp32 scratch that is down-converted to fp16 at the end. Envelope by K, as f32.
-static inline void dispatch_back_h2_mt(int c, int d, int k, const half *x, const half *w,
-                                       half *dX, half *dW, const half *v, int N, cudaStream_t stream = 0,
+template <typename E>
+static inline void dispatch_back_h2_mt(int c, int d, int k, const E *x, const E *w,
+                                       E *dX, E *dW, const E *v, int N, cudaStream_t stream = 0,
                                        Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false, int s = 1)
 {
     float *dWf = nullptr; // fp32 scratch for the split-K reduction
@@ -1736,13 +1752,14 @@ static inline void dispatch_back_h2_mt(int c, int d, int k, const half *x, const
 
     const long long n = (long long)k * c;
     const int nthr2 = 256, nblk2 = (int)((n + nthr2 - 1) / nthr2);
-    dw1d_cast_f32_to_h<<<nblk2, nthr2, 0, stream>>>(dWf, dW, n);
+    dw1d_cast_f32_to<<<nblk2, nthr2, 0, stream>>>(dWf, dW, n);
     cudaFreeAsync(dWf, stream);
 }
 
 // Any-shape twin of dispatch_back_h2_mt (owns the fp32 dW scratch and the fp16 down-convert).
-static inline void dispatch_back_h2_mt_shaped(int c, const int *spatial, int rank, int k, const half *x,
-                                              const half *w, half *dX, half *dW, const half *v, int N,
+template <typename E>
+static inline void dispatch_back_h2_mt_shaped(int c, const int *spatial, int rank, int k, const E *x,
+                                              const E *w, E *dX, E *dW, const E *v, int N,
                                               cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1)
 {
     float *dWf = nullptr;
@@ -1753,6 +1770,6 @@ static inline void dispatch_back_h2_mt_shaped(int c, const int *spatial, int ran
 
     const long long n = (long long)k * c;
     const int nthr2 = 256, nblk2 = (int)((n + nthr2 - 1) / nthr2);
-    dw1d_cast_f32_to_h<<<nblk2, nthr2, 0, stream>>>(dWf, dW, n);
+    dw1d_cast_f32_to<<<nblk2, nthr2, 0, stream>>>(dWf, dW, n);
     cudaFreeAsync(dWf, stream);
 }
