@@ -4,9 +4,16 @@ Backward of the 1D depthwise conv on NHWC `x/v[N][D][D][C]`, weights `w[K][C]`, 
 in [3,127], stride S in {1,2,3,4}. `v = dL/dout` is the upstream gradient; we produce `dW[K][C]`
 and `dX[N][D][D][C]`. Axis-generic (W/H/Z) via the same `Dw1dAxis` template as the forward.
 
-> **Scope:** unlike the forward, the backward is still **square-only** — its dispatchers derive
-> the line count and trailing extent from one `D`. A composed strided stack produces non-square
-> intermediates, so backward needs the same `Dw1dExtents` treatment before such a stack can train.
+The sliced standalone backward dispatchers accept independent spatial extents and per-axis stride
+via `Dw1dExtents`, including non-square 2D and non-cubic 3D shapes.
+
+The fp32 and fp16/bf16 standalone backward and transposed operations support C=3 in addition to
+the 32-step channel walk. Small K uses a fused dX+dW kernel; large K uses separate dX and dW
+kernels. The scalar fp16/bf16 C=3 path accumulates dW in fp32 before casting, while C=32+ keeps
+its packed channel-pair path. Fused W->H C=3 backward reuses these per-axis passes over slabs.
+For a narrow C=3 check, build with `DW1D_K_MIN=9 DW1D_K_MAX=9 DW1D_C_MAX=3` and
+`DW1D_S_VALUES=2`; repeat at K=63 for the separate dX/dW path. See `dw_1d.md` for the
+full incremental build command.
 
 > Recorded on an L4 (300 GB/s, 48 MB L2); the current box is an L40S (864 GB/s, 96 MB L2), so the
 > absolute GB/s and the L2-artifact warnings below have not been re-measured there.
@@ -86,13 +93,13 @@ accuracy. The right lever was cutting smem traffic — done via register-tiling.
 ## Result (L4, N=64) — envelope: fused ≤ K35, separate ≥ K39
 
 | K | fused ms (GB/s, 3×) | separate ms (GB/s, 4×) | best | sep/fused |
-|----:|--------------------:|-----------------------:|:----:|----------:|
-| 7   | **3.48** (231) | 4.50 (239) | fused | 0.77× |
-| 15  | **3.41** (236) | 4.68 (230) | fused | 0.73× |
-| 31  | **4.91** (164) | 5.15 (209) | fused | 0.95× |
-| 47  | 7.60 (106) | **5.98** (180) | sep | 1.27× |
-| 63  | 9.27 (87)  | **6.63** (162) | sep | 1.40× |
-| 95  | 12.61 (64) | **8.47** (127) | sep | 1.49× |
+| ----: | --------------------: | -----------------------: | :----: | ----------: |
+| 7 | **3.48** (231) | 4.50 (239) | fused | 0.77× |
+| 15 | **3.41** (236) | 4.68 (230) | fused | 0.73× |
+| 31 | **4.91** (164) | 5.15 (209) | fused | 0.95× |
+| 47 | 7.60 (106) | **5.98** (180) | sep | 1.27× |
+| 63 | 9.27 (87) | **6.63** (162) | sep | 1.40× |
+| 95 | 12.61 (64) | **8.47** (127) | sep | 1.49× |
 | 127 | 15.96 (50) | **11.01** (97) | sep | 1.45× |
 
 `dW`-only, register-tiled vs atomic (GB/s, 2× traffic): K31 208/194, K63 163/146, K95 126/96,
@@ -174,13 +181,13 @@ Crossover is at **K≈33** (K31 fused 3.02 vs sepR 3.07 ms — a tie; K35 sepR 3
 separate = 4-tensor):
 
 | K | fused ms | separate ms | best | sep/fused |
-|----:|---------:|------------:|:----:|----------:|
-| 15  | **1.77** | 2.48 | fused | 0.71× |
-| 31  | **3.02** | 3.07 | fused | 0.99× |
-| 35  | 3.67 | **3.15** | sep | 1.17× |
-| 47  | 4.50 | **3.45** | sep | 1.30× |
-| 63  | 5.93 | **4.34** | sep | 1.37× |
-| 95  | 8.37 | **5.70** | sep | 1.47× |
+| ----: | ---------: | ------------: | :----: | ----------: |
+| 15 | **1.77** | 2.48 | fused | 0.71× |
+| 31 | **3.02** | 3.07 | fused | 0.99× |
+| 35 | 3.67 | **3.15** | sep | 1.17× |
+| 47 | 4.50 | **3.45** | sep | 1.30× |
+| 63 | 5.93 | **4.34** | sep | 1.37× |
+| 95 | 8.37 | **5.70** | sep | 1.47× |
 | 127 | 10.69 | **7.84** | sep | 1.36× |
 
 `dW`-only, register-tiled vs atomic (ms): K31 1.92/1.93 (1.00×), K47 2.33/3.22 (**1.39×**), K63

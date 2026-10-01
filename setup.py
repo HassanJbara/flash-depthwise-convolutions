@@ -25,7 +25,10 @@ k_min = int(os.environ.get("DW1D_K_MIN", 3))
 k_max = int(os.environ.get("DW1D_K_MAX", 127))
 c_step = int(os.environ.get("DW1D_C_STEP", 32))
 c_max = int(os.environ.get("DW1D_C_MAX", 256))
-gen_slices.main(k_min=k_min, k_max=k_max, c_step=c_step, c_max=c_max)
+s_values = [
+    int(s) for s in os.environ.get("DW1D_S_VALUES", "1 2 3 4").replace(",", " ").split()
+]
+gen_slices.main(k_min=k_min, k_max=k_max, c_step=c_step, c_max=c_max, s_values=s_values)
 
 sources = ["csrc/dw_1d_ext.cu"] + sorted(
     str(p.relative_to(ROOT)) for p in (ROOT / "slices").glob("slice_*.cu")

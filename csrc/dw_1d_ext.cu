@@ -86,7 +86,7 @@ torch::stable::Tensor dw_1d_cuda(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0, "C must be a positive multiple of ", DW1D_C_STEP, " and less than or equal to ", DW1D_C_MAX);
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
     STD_TORCH_CHECK(D > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be odd, >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -147,7 +147,7 @@ torch::stable::Tensor dw_1d_fused_cuda(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_w_contig.size(0);
 
-    STD_TORCH_CHECK(C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0, "C must be a positive multiple of ", DW1D_C_STEP, " and less than or equal to ", DW1D_C_MAX);
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
     STD_TORCH_CHECK(sp[rank - 1] > 0 && sp[rank - 2] > 0, "H and W must be positive integers");
     STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be odd, >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_w_contig.size(1) == C, "Expected w_w to have shape (K, C), but got (", w_w_contig.size(0), ", ", w_w_contig.size(1), ")");
@@ -231,7 +231,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_w_contig.size(0);
 
-    STD_TORCH_CHECK(C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0, "C must be a positive multiple of ", DW1D_C_STEP, " and less than or equal to ", DW1D_C_MAX);
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
     STD_TORCH_CHECK(sp[rank - 1] > 0 && sp[rank - 2] > 0, "H and W must be positive integers");
     STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be odd, >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_w_contig.size(1) == C, "Expected w_w to have shape (K, C), but got (", w_w_contig.size(0), ", ", w_w_contig.size(1), ")");
@@ -303,7 +303,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0, "C must be a positive multiple of ", DW1D_C_STEP, " and less than or equal to ", DW1D_C_MAX);
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
     STD_TORCH_CHECK(D > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be odd, >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -369,7 +369,7 @@ torch::stable::Tensor dw_1d_transposed_cuda(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0, "C must be a positive multiple of ", DW1D_C_STEP, " and less than or equal to ", DW1D_C_MAX);
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
     STD_TORCH_CHECK(Din > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be odd, >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -447,7 +447,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_c
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0, "C must be a positive multiple of ", DW1D_C_STEP, " and less than or equal to ", DW1D_C_MAX);
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
     STD_TORCH_CHECK(Dfull > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be odd, >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -509,7 +509,7 @@ torch::stable::Tensor dw_1d_cuda_h2(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0, "C must be a positive multiple of ", DW1D_C_STEP, " and less than or equal to ", DW1D_C_MAX);
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
     STD_TORCH_CHECK(D > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be odd, >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -569,7 +569,7 @@ torch::stable::Tensor dw_1d_fused_h2_cuda(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_w_contig.size(0);
 
-    STD_TORCH_CHECK(C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0, "C must be a positive multiple of ", DW1D_C_STEP, " and less than or equal to ", DW1D_C_MAX);
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
     STD_TORCH_CHECK(sp[rank - 1] > 0 && sp[rank - 2] > 0, "H and W must be positive integers");
     STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be odd, >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_w_contig.size(1) == C, "Expected w_w to have shape (K, C), but got (", w_w_contig.size(0), ", ", w_w_contig.size(1), ")");
@@ -654,7 +654,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_w_contig.size(0);
 
-    STD_TORCH_CHECK(C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0, "C must be a positive multiple of ", DW1D_C_STEP, " and less than or equal to ", DW1D_C_MAX);
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
     STD_TORCH_CHECK(sp[rank - 1] > 0 && sp[rank - 2] > 0, "H and W must be positive integers");
     STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be odd, >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_w_contig.size(1) == C, "Expected w_w to have shape (K, C), but got (", w_w_contig.size(0), ", ", w_w_contig.size(1), ")");
@@ -727,7 +727,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_h2(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0, "C must be a positive multiple of ", DW1D_C_STEP, " and less than or equal to ", DW1D_C_MAX);
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
     STD_TORCH_CHECK(D > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be odd, >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -783,7 +783,7 @@ torch::stable::Tensor dw_1d_transposed_h2_cuda(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0, "C must be a positive multiple of ", DW1D_C_STEP, " and less than or equal to ", DW1D_C_MAX);
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
     STD_TORCH_CHECK(Din > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be odd, >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -856,7 +856,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0, "C must be a positive multiple of ", DW1D_C_STEP, " and less than or equal to ", DW1D_C_MAX);
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
     STD_TORCH_CHECK(Dfull > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be odd, >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");

@@ -20,6 +20,7 @@ from flash_depthwise.ops import (
     dw_1d_bf16,
     dw_1d_fused,
     dw_1d_fused_bf16,
+    dw_1d_fused_half,
     dw_1d_half_pipe,
     dw_1d_transposed,
     dw_1d_transposed_bf16,
@@ -112,8 +113,8 @@ def test_depthwise_antialias_matches_blur_reference(stride):
     x = rand_nhwc(n, h, w, c)
     wt = torch.randn(k, c, device=DEV)
 
-    mod = DepthwiseConv1d(c, k, axis=0, stride=stride, antialias=3, pw=None).to(DEV)
-    mod.weight.data.copy_(wt)
+    mod = DepthwiseConv1d(c, k, axis=0, stride=stride, antialias=3).to(DEV)
+    mod.weight.data.copy_(wt.t().unsqueeze(1))
     got = mod(x)
 
     exp = dw_1d(x, blur_weight_reference(wt, 3), 0, False, stride)
@@ -135,6 +136,55 @@ def test_forward_nonsquare_strided(shape, axis, stride):
     assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4), (got - exp).abs().max()
 
 
+@pytest.mark.parametrize("shape", [(1, 5, 7), (2, 31, 35)])
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("stride", [1, 2, 3, 4], ids=["s1", "s2", "s3", "s4"])
+def test_forward_c3(shape, axis, stride):
+    n, h, w = shape
+    x = rand_nhwc(n, h, w, 3)
+    wt = torch.randn(9, 3, device=DEV)
+    got = dw_1d(x, wt, axis, False, stride)
+    exp = ref_dw1d(x, wt, axis, stride)
+    assert got.shape == exp.shape
+    assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4), (got - exp).abs().max()
+
+
+@pytest.mark.parametrize("stride", [1, 2, 3, 4], ids=["s1", "s2", "s3", "s4"])
+def test_forward_c3_depth(stride):
+    x = torch.randn(1, 7, 5, 9, 3, device=DEV)
+    wt = torch.randn(9, 3, device=DEV)
+    got = dw_1d(x, wt, 2, True, stride)
+    exp = (
+        F.conv3d(
+            x.permute(0, 4, 1, 2, 3).contiguous(),
+            wt.t().reshape(3, 1, 9, 1, 1),
+            stride=(stride, 1, 1),
+            padding=(4, 0, 0),
+            groups=3,
+        )
+        .permute(0, 2, 3, 4, 1)
+        .contiguous()
+    )
+    assert got.shape == exp.shape
+    assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4), (got - exp).abs().max()
+
+
+def test_forward_c32_regression():
+    x = rand_nhwc(2, 31, 35, 32)
+    wt = torch.randn(9, 32, device=DEV)
+    got = dw_1d(x, wt, 0, False, 2)
+    exp = ref_dw1d(x, wt, 0, 2)
+    assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4), (got - exp).abs().max()
+
+
+@pytest.mark.parametrize("channels", [1, 2, 4, 5])
+def test_forward_rejects_uncompiled_channels_c3(channels):
+    x = rand_nhwc(1, 5, 7, channels)
+    wt = torch.randn(9, channels, device=DEV)
+    with pytest.raises(RuntimeError, match="C must be 3 or a positive multiple"):
+        dw_1d(x, wt)
+
+
 @pytest.mark.parametrize("shape", [(2, 64, 32), (2, 128, 7)])
 @pytest.mark.parametrize("axis", [0, 1])
 @pytest.mark.parametrize("stride", [1, 2])
@@ -147,6 +197,52 @@ def test_forward_half_nonsquare(shape, axis, stride):
     exp = ref_dw1d(x.float(), wt.float(), axis, stride)
     assert got.shape == exp.shape
     assert (got - exp).abs().max() / exp.abs().max() < 5e-2
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("k", [9, 63], ids=["k9", "k63"])
+@pytest.mark.parametrize("stride", [1, 2, 3, 4], ids=["s1", "s2", "s3", "s4"])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_forward_c3_16bit(dtype, k, stride, axis):
+    x = rand_nhwc(2, 21, 15, 3, dtype)
+    wt = torch.randn(k, 3, device=DEV, dtype=dtype)
+    op = dw_1d_half_pipe if dtype == torch.float16 else dw_1d_bf16
+    got = op(x, wt, axis, False, stride)
+    exp = ref_dw1d(x.float(), wt.float(), axis, stride)
+    assert got.shape == exp.shape and got.dtype == dtype
+    assert (got.float() - exp).abs().max() / exp.abs().max() < 5e-2
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_forward_c3_16bit_depth(dtype):
+    x = torch.randn(1, 7, 5, 9, 3, device=DEV, dtype=dtype)
+    wt = torch.randn(63, 3, device=DEV, dtype=dtype)
+    op = dw_1d_half_pipe if dtype == torch.float16 else dw_1d_bf16
+    got = op(x, wt, 2, True, 2)
+    exp = (
+        F.conv3d(
+            x.float().permute(0, 4, 1, 2, 3).contiguous(),
+            wt.float().t().reshape(3, 1, 63, 1, 1),
+            stride=(2, 1, 1),
+            padding=(31, 0, 0),
+            groups=3,
+        )
+        .permute(0, 2, 3, 4, 1)
+        .contiguous()
+    )
+    assert got.shape == exp.shape and got.dtype == dtype
+    assert (got.float() - exp).abs().max() / exp.abs().max() < 5e-2
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_forward_c32_16bit_regression(dtype):
+    x = rand_nhwc(2, 21, 15, 32, dtype)
+    wt = torch.randn(63, 32, device=DEV, dtype=dtype)
+    op = dw_1d_half_pipe if dtype == torch.float16 else dw_1d_bf16
+    got = op(x, wt, 1, False, 2)
+    exp = ref_dw1d(x.float(), wt.float(), 1, 2)
+    assert got.shape == exp.shape and got.dtype == dtype
+    assert (got.float() - exp).abs().max() / exp.abs().max() < 5e-2
 
 
 @pytest.mark.parametrize("sw,sh", [(1, 1), (2, 1), (1, 2), (2, 2), (3, 2)])
@@ -175,6 +271,131 @@ def test_fused_shape(sw, sh):
     assert out.shape == (n, (h - 1) // sh + 1, (w - 1) // sw + 1, c)
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float32, torch.float16, torch.bfloat16],
+    ids=["fp32", "fp16", "bf16"],
+)
+@pytest.mark.parametrize("k", [9, 63], ids=["k9", "k63"])
+@pytest.mark.parametrize(
+    "sw,sh",
+    [(1, 1), (2, 1), (1, 2), (2, 2), (3, 2), (4, 3)],
+    ids=["s1_s1", "s2_s1", "s1_s2", "s2_s2", "s3_s2", "s4_s3"],
+)
+@pytest.mark.parametrize("use_3d", [False, True], ids=["2d", "3d"])
+def test_fused_c3(dtype, k, sw, sh, use_3d):
+    x = torch.randn(
+        (2, 3, 21, 15, 3) if use_3d else (2, 21, 15, 3), device=DEV, dtype=dtype
+    )
+    w_w = torch.randn(k, 3, device=DEV, dtype=dtype)
+    w_h = torch.randn(k, 3, device=DEV, dtype=dtype)
+    fused = (
+        dw_1d_fused
+        if dtype == torch.float32
+        else dw_1d_fused_bf16
+        if dtype == torch.bfloat16
+        else dw_1d_fused_half
+    )
+    forward = (
+        dw_1d
+        if dtype == torch.float32
+        else dw_1d_bf16
+        if dtype == torch.bfloat16
+        else dw_1d_half_pipe
+    )
+
+    xa, wwa, wha = (t.clone().requires_grad_() for t in (x, w_w, w_h))
+    got = fused(xa, wwa, wha, use_3d, sw, sh)
+    grad = torch.randn_like(got)
+    got.backward(grad)
+
+    xb, wwb, whb = (t.clone().requires_grad_() for t in (x, w_w, w_h))
+    exp = forward(forward(xb, wwb, 0, use_3d, sw), whb, 1, use_3d, sh)
+    exp.backward(grad)
+    tol = 1e-3 if dtype == torch.float32 else 5e-2
+    assert got.shape == exp.shape and got.dtype == dtype
+    assert _rel(got, exp) < tol
+    for result, expected in (
+        (xa.grad, xb.grad),
+        (wwa.grad, wwb.grad),
+        (wha.grad, whb.grad),
+    ):
+        assert result is not None and expected is not None
+        assert _rel(result, expected) < tol
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float32, torch.float16, torch.bfloat16],
+    ids=["fp32", "fp16", "bf16"],
+)
+def test_fused_c3_slab_tail(dtype):
+    x = rand_nhwc(35, 5, 7, 3, dtype)
+    w_w = torch.randn(9, 3, device=DEV, dtype=dtype)
+    w_h = torch.randn(9, 3, device=DEV, dtype=dtype)
+    fused = (
+        dw_1d_fused
+        if dtype == torch.float32
+        else dw_1d_fused_bf16
+        if dtype == torch.bfloat16
+        else dw_1d_fused_half
+    )
+    forward = (
+        dw_1d
+        if dtype == torch.float32
+        else dw_1d_bf16
+        if dtype == torch.bfloat16
+        else dw_1d_half_pipe
+    )
+
+    xa, wwa, wha = (t.clone().requires_grad_() for t in (x, w_w, w_h))
+    got = fused(xa, wwa, wha, False, 2, 2)
+    grad = torch.randn_like(got)
+    got.backward(grad)
+    xb, wwb, whb = (t.clone().requires_grad_() for t in (x, w_w, w_h))
+    exp = forward(forward(xb, wwb, 0, False, 2), whb, 1, False, 2)
+    exp.backward(grad)
+
+    tol = 1e-3 if dtype == torch.float32 else 5e-2
+    assert _rel(got, exp) < tol
+    for result, expected in (
+        (xa.grad, xb.grad),
+        (wwa.grad, wwb.grad),
+        (wha.grad, whb.grad),
+    ):
+        assert result is not None and expected is not None
+        assert _rel(result, expected) < tol
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float32, torch.float16, torch.bfloat16],
+    ids=["fp32", "fp16", "bf16"],
+)
+@pytest.mark.parametrize("channels", [1, 2, 4, 5])
+def test_unsupported_small_channels(dtype, channels):
+    x = rand_nhwc(1, 5, 7, channels, dtype)
+    wt = torch.randn(9, channels, device=DEV, dtype=dtype)
+    forward = (
+        dw_1d
+        if dtype == torch.float32
+        else dw_1d_bf16
+        if dtype == torch.bfloat16
+        else dw_1d_half_pipe
+    )
+    fused = (
+        dw_1d_fused
+        if dtype == torch.float32
+        else dw_1d_fused_bf16
+        if dtype == torch.bfloat16
+        else dw_1d_fused_half
+    )
+    with pytest.raises(RuntimeError, match="C must be 3 or"):
+        forward(x, wt, 0, False, 2)
+    with pytest.raises(RuntimeError, match="C must be 3 or"):
+        fused(x, wt, wt, False, 2, 2)
+
+
 @pytest.mark.parametrize("shape", [(2, 64, 32), (2, 40, 72)])
 @pytest.mark.parametrize("axis", [0, 1])
 @pytest.mark.parametrize("stride", [1, 2])
@@ -196,6 +417,71 @@ def test_backward_nonsquare(shape, axis, stride):
     )
     # dW is an atomic reduction -> compare with a looser relative tolerance.
     assert (wa.grad - wb.grad).abs().max() / wb.grad.abs().max() < 1e-3
+
+
+@pytest.mark.parametrize("k", [9, 63], ids=["k9", "k63"])
+@pytest.mark.parametrize("stride", [1, 2, 3, 4], ids=["s1", "s2", "s3", "s4"])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_backward_c3(k, stride, axis):
+    x = rand_nhwc(2, 21, 15, 3)
+    wt = torch.randn(k, 3, device=DEV)
+    xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    out = dw_1d(xa, wa, axis, False, stride)
+    grad = torch.randn_like(out)
+    out.backward(grad)
+
+    xb, wb = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    ref_dw1d(xb, wb, axis, stride).backward(grad)
+    assert xa.grad is not None and xb.grad is not None
+    assert wa.grad is not None and wb.grad is not None
+    assert torch.allclose(xa.grad, xb.grad, rtol=1e-3, atol=1e-3)
+    assert (wa.grad - wb.grad).abs().max() / wb.grad.abs().max() < 1e-3
+
+
+@pytest.mark.parametrize("k", [9, 63], ids=["k9", "k63"])
+def test_backward_c3_depth(k):
+    x = torch.randn(1, 7, 5, 9, 3, device=DEV)
+    wt = torch.randn(k, 3, device=DEV)
+    xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    out = dw_1d(xa, wa, 2, True, 2)
+    grad = torch.randn_like(out)
+    out.backward(grad)
+
+    xb, wb = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    ref = (
+        F.conv3d(
+            xb.permute(0, 4, 1, 2, 3).contiguous(),
+            wb.t().reshape(3, 1, k, 1, 1),
+            stride=(2, 1, 1),
+            padding=(k // 2, 0, 0),
+            groups=3,
+        )
+        .permute(0, 2, 3, 4, 1)
+        .contiguous()
+    )
+    ref.backward(grad)
+    assert xa.grad is not None and xb.grad is not None
+    assert wa.grad is not None and wb.grad is not None
+    assert torch.allclose(xa.grad, xb.grad, rtol=1e-3, atol=1e-3)
+    assert (wa.grad - wb.grad).abs().max() / wb.grad.abs().max() < 1e-3
+
+
+def test_backward_transposed_c32_regression():
+    x = rand_nhwc(2, 21, 15, 32)
+    wt = torch.randn(9, 32, device=DEV)
+    xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    dw_1d(xa, wa, 1, False, 2).sum().backward()
+    xb, wb = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    ref_dw1d(xb, wb, 1, 2).sum().backward()
+    assert xa.grad is not None and xb.grad is not None
+    assert wa.grad is not None and wb.grad is not None
+    assert torch.allclose(xa.grad, xb.grad, rtol=1e-3, atol=1e-3)
+    assert (wa.grad - wb.grad).abs().max() / wb.grad.abs().max() < 1e-3
+
+    got = dw_1d_transposed(x, wt, 0, False, 2, 1)
+    with torch.backends.cudnn.flags(enabled=False):
+        exp = ref_dw1d_transposed(x, wt, 0, 2, 1)
+    assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.parametrize("sw,sh", [(1, 1), (2, 2), (2, 1)])
@@ -317,6 +603,62 @@ def test_transposed_backward(shape, axis, stride):
     assert (wa.grad - wb.grad).abs().max() / wb.grad.abs().max() < 1e-3
 
 
+@pytest.mark.parametrize("k", [9, 63], ids=["k9", "k63"])
+@pytest.mark.parametrize("stride", [1, 2, 3, 4], ids=["s1", "s2", "s3", "s4"])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_transposed_c3(k, stride, axis):
+    x = rand_nhwc(2, 11, 13, 3)
+    wt = torch.randn(k, 3, device=DEV)
+    for output_padding in range(stride):
+        xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
+        got = dw_1d_transposed(xa, wa, axis, False, stride, output_padding)
+        grad = torch.randn_like(got)
+        got.backward(grad)
+
+        xb, wb = x.clone().requires_grad_(), wt.clone().requires_grad_()
+        with torch.backends.cudnn.flags(enabled=False):
+            exp = ref_dw1d_transposed(xb, wb, axis, stride, output_padding)
+            exp.backward(grad)
+        assert xa.grad is not None and xb.grad is not None
+        assert wa.grad is not None and wb.grad is not None
+        assert got.shape == exp.shape
+        assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4)
+        assert torch.allclose(xa.grad, xb.grad, rtol=1e-3, atol=1e-3)
+        assert (wa.grad - wb.grad).abs().max() / wb.grad.abs().max() < 1e-3
+
+
+@pytest.mark.parametrize("k", [9, 63], ids=["k9", "k63"])
+def test_transposed_c3_depth(k):
+    x = torch.randn(1, 5, 7, 9, 3, device=DEV)
+    wt = torch.randn(k, 3, device=DEV)
+    xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    got = dw_1d_transposed(xa, wa, 2, True, 2, 1)
+    grad = torch.randn_like(got)
+    got.backward(grad)
+
+    xb, wb = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    with torch.backends.cudnn.flags(enabled=False):
+        exp = (
+            F.conv_transpose3d(
+                xb.permute(0, 4, 1, 2, 3).contiguous(),
+                wb.t().reshape(3, 1, k, 1, 1),
+                stride=(2, 1, 1),
+                padding=(k // 2, 0, 0),
+                output_padding=(1, 0, 0),
+                groups=3,
+            )
+            .permute(0, 2, 3, 4, 1)
+            .contiguous()
+        )
+        exp.backward(grad)
+    assert xa.grad is not None and xb.grad is not None
+    assert wa.grad is not None and wb.grad is not None
+    assert got.shape == exp.shape
+    assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4)
+    assert torch.allclose(xa.grad, xb.grad, rtol=1e-3, atol=1e-3)
+    assert (wa.grad - wb.grad).abs().max() / wb.grad.abs().max() < 1e-3
+
+
 @pytest.mark.parametrize("stride", [2, 3, 4])
 @pytest.mark.parametrize("axis", [0, 1])
 def test_transposed_inverts_strided_forward_shape(stride, axis):
@@ -368,6 +710,150 @@ BF16_TOL = 5e-2
 
 def _rel(got, exp):
     return ((got.float() - exp.float()).abs().max() / exp.float().abs().max()).item()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("k", [9, 63], ids=["k9", "k63"])
+@pytest.mark.parametrize("stride", [1, 2, 3, 4], ids=["s1", "s2", "s3", "s4"])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_backward_c3_16bit(dtype, k, stride, axis):
+    x = rand_nhwc(2, 21, 15, 3, dtype)
+    wt = torch.randn(k, 3, device=DEV, dtype=dtype)
+    op = dw_1d_half_pipe if dtype == torch.float16 else dw_1d_bf16
+    xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    out = op(xa, wa, axis, False, stride)
+    grad = torch.randn_like(out)
+    out.backward(grad)
+
+    xb, wb = x.float().requires_grad_(), wt.float().requires_grad_()
+    with torch.backends.cudnn.flags(enabled=False):
+        ref_dw1d(xb, wb, axis, stride).backward(grad.float())
+    assert xa.grad is not None and xb.grad is not None
+    assert wa.grad is not None and wb.grad is not None
+    assert _rel(xa.grad, xb.grad) < BF16_TOL
+    assert _rel(wa.grad, wb.grad) < BF16_TOL
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_backward_c3_16bit_depth(dtype):
+    x = torch.randn(1, 7, 5, 9, 3, device=DEV, dtype=dtype)
+    wt = torch.randn(63, 3, device=DEV, dtype=dtype)
+    op = dw_1d_half_pipe if dtype == torch.float16 else dw_1d_bf16
+    xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    out = op(xa, wa, 2, True, 2)
+    grad = torch.randn_like(out)
+    out.backward(grad)
+
+    xb, wb = x.float().requires_grad_(), wt.float().requires_grad_()
+    with torch.backends.cudnn.flags(enabled=False):
+        ref = (
+            F.conv3d(
+                xb.permute(0, 4, 1, 2, 3).contiguous(),
+                wb.t().reshape(3, 1, 63, 1, 1),
+                stride=(2, 1, 1),
+                padding=(31, 0, 0),
+                groups=3,
+            )
+            .permute(0, 2, 3, 4, 1)
+            .contiguous()
+        )
+        ref.backward(grad.float())
+    assert xa.grad is not None and xb.grad is not None
+    assert wa.grad is not None and wb.grad is not None
+    assert _rel(xa.grad, xb.grad) < BF16_TOL
+    assert _rel(wa.grad, wb.grad) < BF16_TOL
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("k", [9, 63], ids=["k9", "k63"])
+@pytest.mark.parametrize("stride", [1, 2, 3, 4], ids=["s1", "s2", "s3", "s4"])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_transposed_c3_16bit(dtype, k, stride, axis):
+    x = rand_nhwc(2, 11, 13, 3, dtype)
+    wt = torch.randn(k, 3, device=DEV, dtype=dtype)
+    op = dw_1d_transposed_half if dtype == torch.float16 else dw_1d_transposed_bf16
+    for output_padding in range(stride):
+        xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
+        got = op(xa, wa, axis, False, stride, output_padding)
+        grad = torch.randn_like(got)
+        got.backward(grad)
+
+        xb, wb = x.float().requires_grad_(), wt.float().requires_grad_()
+        with torch.backends.cudnn.flags(enabled=False):
+            exp = ref_dw1d_transposed(xb, wb, axis, stride, output_padding)
+            exp.backward(grad.float())
+        assert xa.grad is not None and xb.grad is not None
+        assert wa.grad is not None and wb.grad is not None
+        assert got.shape == exp.shape and got.dtype == dtype
+        assert _rel(got, exp) < BF16_TOL
+        assert _rel(xa.grad, xb.grad) < BF16_TOL
+        assert _rel(wa.grad, wb.grad) < BF16_TOL
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_transposed_c3_16bit_depth(dtype):
+    x = torch.randn(1, 5, 7, 9, 3, device=DEV, dtype=dtype)
+    wt = torch.randn(63, 3, device=DEV, dtype=dtype)
+    op = dw_1d_transposed_half if dtype == torch.float16 else dw_1d_transposed_bf16
+    xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
+    got = op(xa, wa, 2, True, 2, 1)
+    grad = torch.randn_like(got)
+    got.backward(grad)
+
+    xb, wb = x.float().requires_grad_(), wt.float().requires_grad_()
+    with torch.backends.cudnn.flags(enabled=False):
+        exp = (
+            F.conv_transpose3d(
+                xb.permute(0, 4, 1, 2, 3).contiguous(),
+                wb.t().reshape(3, 1, 63, 1, 1),
+                stride=(2, 1, 1),
+                padding=(31, 0, 0),
+                output_padding=(1, 0, 0),
+                groups=3,
+            )
+            .permute(0, 2, 3, 4, 1)
+            .contiguous()
+        )
+        exp.backward(grad.float())
+    assert xa.grad is not None and xb.grad is not None
+    assert wa.grad is not None and wb.grad is not None
+    assert got.shape == exp.shape and got.dtype == dtype
+    assert _rel(got, exp) < BF16_TOL
+    assert _rel(xa.grad, xb.grad) < BF16_TOL
+    assert _rel(wa.grad, wb.grad) < BF16_TOL
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_backward_transposed_c32_16bit_regression(dtype):
+    x = rand_nhwc(2, 11, 13, 32, dtype)
+    wt = torch.randn(63, 32, device=DEV, dtype=dtype)
+    forward = dw_1d_half_pipe if dtype == torch.float16 else dw_1d_bf16
+    transposed = (
+        dw_1d_transposed_half if dtype == torch.float16 else dw_1d_transposed_bf16
+    )
+    for op, ref_op in (
+        (
+            lambda input, weight: forward(input, weight, 1, False, 2),
+            lambda input, weight: ref_dw1d(input, weight, 1, 2),
+        ),
+        (
+            lambda input, weight: transposed(input, weight, 0, False, 2, 1),
+            lambda input, weight: ref_dw1d_transposed(input, weight, 0, 2, 1),
+        ),
+    ):
+        xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
+        out = op(xa, wa)
+        grad = torch.randn_like(out)
+        out.backward(grad)
+        xb, wb = x.float().requires_grad_(), wt.float().requires_grad_()
+        with torch.backends.cudnn.flags(enabled=False):
+            exp = ref_op(xb, wb)
+            exp.backward(grad.float())
+        assert xa.grad is not None and xb.grad is not None
+        assert wa.grad is not None and wb.grad is not None
+        assert _rel(out, exp) < BF16_TOL
+        assert _rel(xa.grad, xb.grad) < BF16_TOL
+        assert _rel(wa.grad, wb.grad) < BF16_TOL
 
 
 @pytest.mark.parametrize("shape", [(2, 64, 32), (2, 128, 7), (2, 40, 72)])

@@ -646,6 +646,12 @@ template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
 static void dispatch_dX_f32_cwalk_ext(int c, int k, const float *w, const float *v, float *dX,
                                       Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
 {
+    if (c == 3)
+    {
+        const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
+        dispatch_dX_f32_c<3, Klo, Khi, S>(dbf, k, w, v, dX, e, stream, axis);
+        return;
+    }
     if constexpr (C <= Chi)
     {
         if (c == C)
@@ -706,6 +712,12 @@ static void dispatch_fused_back_f32_cwalk_ext(int c, int k, const float *x, cons
                                               float *dW, float *dX, Dw1dExtents e, cudaStream_t stream,
                                               Dw1dAxis axis)
 {
+    if (c == 3)
+    {
+        const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
+        dispatch_fused_back_f32_c<3, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream, axis);
+        return;
+    }
     if constexpr (C <= Chi)
     {
         if (c == C)
@@ -756,6 +768,12 @@ template <int Klo, int Khi, int S, int KC, int C = DW1D_C_STEP, int Chi = DW1D_C
 static void dispatch_dW_f32_r_cwalk_ext(int c, int k, const float *x, const float *v, float *dW,
                                         Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
 {
+    if (c == 3)
+    {
+        const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
+        dispatch_dW_f32_r_c<3, Klo, Khi, S, KC>(dbf, k, x, v, dW, e, stream, axis);
+        return;
+    }
     if constexpr (C <= Chi)
     {
         if (c == C)
@@ -1510,6 +1528,90 @@ static void dispatch_dX_h2(int k, const E *w, const E *v, E *dX, Dw1dExtents e,
     }
 }
 
+template <int S, bool TrivialT, bool DoDX, bool DoDW, typename E>
+__global__ void dw1d_back_scalar_c3(const E *__restrict__ x, const E *__restrict__ w,
+                                    const E *__restrict__ v, float *__restrict__ dW,
+                                    E *__restrict__ dX, int K, int D, int Dout, int Targ)
+{
+    constexpr int RX = S <= 2 ? RXV : 4;
+    extern __shared__ float dwp[];
+    const int ch = threadIdx.x;
+    const int base = blockIdx.y * blockDim.y * RX;
+    const int pos0 = base + threadIdx.y * RX;
+    const long long T = TrivialT ? 1 : Targ;
+    const long long line = blockIdx.x;
+    const long long leadingIdx = line / T;
+    const long long trailingIdx = line % T;
+    const long long xbase = (leadingIdx * (long long)D * T + trailingIdx) * 3 + ch;
+    const long long vbase = (leadingIdx * (long long)Dout * T + trailingIdx) * 3 + ch;
+    const long long pitch = T * 3;
+
+    if constexpr (DoDW)
+    {
+        for (int kx = threadIdx.y; kx < K; kx += blockDim.y)
+            dwp[kx * 3 + ch] = 0.f;
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int rx = 0; rx < RX; ++rx)
+    {
+        const int pos = pos0 + rx;
+        if constexpr (DoDX)
+        {
+            if (pos < D)
+            {
+                float acc = 0.f;
+                for (int kx = 0; kx < K; ++kx)
+                {
+                    const int source = pos + K / 2 - kx;
+                    if (source >= 0 && source % S == 0 && source / S < Dout)
+                        acc = fmaf(Dw1dPair<E>::to_f(v[vbase + (long long)(source / S) * pitch]),
+                                   Dw1dPair<E>::to_f(w[kx * 3 + ch]), acc);
+                }
+                dX[xbase + (long long)pos * pitch] = Dw1dPair<E>::from_f(acc);
+            }
+        }
+        if constexpr (DoDW)
+        {
+            if (pos < Dout)
+            {
+                const float vv = Dw1dPair<E>::to_f(v[vbase + (long long)pos * pitch]);
+                for (int kx = 0; kx < K; ++kx)
+                {
+                    const int source = pos * S + kx - K / 2;
+                    if (source >= 0 && source < D)
+                        atomicAdd(&dwp[kx * 3 + ch], vv * Dw1dPair<E>::to_f(x[xbase + (long long)source * pitch]));
+                }
+            }
+        }
+    }
+
+    if constexpr (DoDW)
+    {
+        __syncthreads();
+        for (int kx = threadIdx.y; kx < K; kx += blockDim.y)
+            atomicAdd(&dW[kx * 3 + ch], dwp[kx * 3 + ch]);
+    }
+}
+
+template <int S, bool DoDX, bool DoDW, typename E>
+static void dispatch_back_scalar_c3(int k, const E *x, const E *w, const E *v, float *dW,
+                                    E *dX, Dw1dExtents e, cudaStream_t stream)
+{
+    constexpr int RX = dw1d_rx_for_s(S);
+    const int extent = DoDX ? e.dwork : e.dout;
+    const int dbf = dw1d_dbf(extent, RX);
+    const int db = dbf * RX;
+    dim3 grid((unsigned)e.lines, (extent + db - 1) / db);
+    dim3 block(3, dbf);
+    const size_t smem = DoDW ? (size_t)k * 3 * sizeof(float) : 0;
+    if (e.t == 1)
+        dw1d_back_scalar_c3<S, true, DoDX, DoDW><<<grid, block, smem, stream>>>(x, w, v, dW, dX, k, e.dwork, e.dout, e.t);
+    else
+        dw1d_back_scalar_c3<S, false, DoDX, DoDW><<<grid, block, smem, stream>>>(x, w, v, dW, dX, k, e.dwork, e.dout, e.t);
+}
+
 template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, typename E>
 static void dispatch_dX_h2_c(int dbf, int k, const E *w, const E *v, E *dX, Dw1dExtents e,
                              cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
@@ -1528,6 +1630,11 @@ template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, ty
 static void dispatch_dX_h2_cwalk_ext(int c, int k, const E *w, const E *v, E *dX,
                                      Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
 {
+    if (c == 3)
+    {
+        dispatch_back_scalar_c3<S, true, false>(k, v, w, v, nullptr, dX, e, stream);
+        return;
+    }
     if constexpr (C <= Chi)
     {
         if (c == C)
@@ -1583,6 +1690,11 @@ static void dispatch_fused_back_h2_cwalk_ext(int c, int k, const E *x, const E *
                                              float *dW, E *dX, Dw1dExtents e, cudaStream_t stream,
                                              Dw1dAxis axis)
 {
+    if (c == 3)
+    {
+        dispatch_back_scalar_c3<S, true, true>(k, x, w, v, dW, dX, e, stream);
+        return;
+    }
     if constexpr (C <= Chi)
     {
         if (c == C)
@@ -1632,6 +1744,11 @@ template <int Klo, int Khi, int S, int KC, int C = DW1D_C_STEP, int Chi = DW1D_C
 static void dispatch_dW_h2_r_cwalk_ext(int c, int k, const E *x, const E *v, float *dW,
                                        Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
 {
+    if (c == 3)
+    {
+        dispatch_back_scalar_c3<S, false, true, E>(k, x, v, v, dW, nullptr, e, stream);
+        return;
+    }
     if constexpr (C <= Chi)
     {
         if (c == C)

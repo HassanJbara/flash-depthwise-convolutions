@@ -105,21 +105,21 @@ enum class Dw1dAxis
 //   Only T=1 (the W pass) is compile-time, selected by the TrivialT template so /T,%T,*T fold away.
 //   Nothing here requires H==W: T and D are independent, which is what lets a strided pass along
 //   one axis ([N][H][W/S][C]) feed the next pass along another. See Dw1dExtents below.
-//   grid.x = folded non-working dims (leading*T+trailing); grid.y = working tiles; grid.z = channels.
+//   grid.x = folded non-working dims (paired for C=3, S=2); grid.y = working tiles; grid.z = channels.
 //
 // Also generalized over a compile-time stride S: output extent along the working axis is
 // Dout = floor((D-1)/S)+1 (same-style padding, pad = K/2, matches PyTorch Conv1d stride
 // semantics). At S=1, Dout==D and this is bit-identical to the unstrided kernel it replaces
 // (SW=(DBT*RX-1)*S+K == DBT*RX+K-1, sm[(o0+rx)*S+kx] == sm[o0+rx+kx]).
-template <int K, int RX, int CB, int DBT, int S, bool TrivialT>
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT, int ROWS = 1>
 __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ w,
-                         float *__restrict__ out, int C, int D, int Dout, int Targ)
+                         float *__restrict__ out, int C, int D, int Dout, int Targ, long long NLines)
 {
     constexpr int SW = (DBT * RX - 1) * S + K; // input positions needed for one block's output tile
-    static_assert((long long)SW * CB * (long long)sizeof(float) <= 48LL * 1024LL,
+    static_assert((long long)ROWS * SW * CB * (long long)sizeof(float) <= 48LL * 1024LL,
                   "dw1d_f32: static smem exceeds the 48KB default budget for this "
                   "(K,S,RX,DBT,C) combo -- reduce DBT/RX or add dynamic-smem opt-in");
-    __shared__ float sm[SW][CB];
+    __shared__ float sm[ROWS][SW][CB];
     long long T;
     if constexpr (TrivialT)
         T = 1; // contiguous axis (the W pass): /T, %T, *T fold away
@@ -132,7 +132,7 @@ __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ 
     const int ch = threadIdx.x;
     const int c = blockIdx.z * CB + ch;
     const int ty = threadIdx.y;
-    const long long line = (long long)blockIdx.x;
+    const long long line = (long long)blockIdx.x * ROWS + threadIdx.z;
     const long long leadingIdx = line / T;
     const long long trailingIdx = line % T;
     const int workingStart = blockIdx.y * (DBT * RX); // first OUTPUT position this block owns
@@ -145,10 +145,10 @@ __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ 
     for (int i = ty; i < SW; i += blockDim.y, addr += step)
     {
         const int workingIdx = workingStart * S + i - r;
-        if (workingIdx >= 0 && workingIdx < D)
-            sm[i][ch] = x[addr];
+        if ((ROWS == 1 || line < NLines) && workingIdx >= 0 && workingIdx < D)
+            sm[threadIdx.z][i][ch] = x[addr];
         else
-            sm[i][ch] = 0.f; // halo padding
+            sm[threadIdx.z][i][ch] = 0.f; // halo padding
     }
     __syncthreads();
 
@@ -156,10 +156,9 @@ __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ 
     // When DBT is chosen larger than the exact-fit dw1d_dbf(Dout,RX) (extra warps kept around
     // purely to add more parallelism to the cooperative halo load above, amortizing its loop
     // trip count over more warps when Dout/DBT is small), this whole warp's RX-block can be
-    // entirely beyond Dout. All 32 lanes in a warp share the same ty (blockDim.x==32==warpSize),
-    // so this is a divergence-free, warp-uniform early exit -- skips the compute loop entirely
-    // instead of wastefully computing RX*K FMAs per lane that the store guard below would discard.
-    if (workingStart + o0 >= Dout)
+    // entirely beyond Dout. The only block-wide barrier is above, so inactive lanes can exit
+    // without skipping a later synchronization or doing RX*K FMAs for discarded results.
+    if ((ROWS > 1 && line >= NLines) || workingStart + o0 >= Dout)
         return;
 
     float acc[RX];
@@ -180,7 +179,7 @@ __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ 
         const float wv = w[(long long)kx * C + c];
 #pragma unroll
         for (int rx = 0; rx < RX; ++rx)
-            acc[rx] += sm[base[rx] + kx][ch] * wv;
+            acc[rx] += sm[threadIdx.z][base[rx] + kx][ch] * wv;
     }
 
     const long long baseOut = (leadingIdx * (long long)Dout * T + trailingIdx) * C + c;
@@ -364,6 +363,72 @@ __global__ void __launch_bounds__(CT * (128 / RX))
     }
 }
 
+template <int S, bool TrivialT, typename E>
+__global__ void dw1d_scalar_c3(const E *__restrict__ x, const E *__restrict__ w,
+                               E *__restrict__ out, int K, int D, int Dout, int Targ)
+{
+    constexpr int RX = S <= 2 ? RXV : 4;
+    extern __shared__ float sm[];
+    const int DB = blockDim.y * RX;
+    const int SW = (DB - 1) * S + K;
+    const int ch = threadIdx.x;
+    const int ty = threadIdx.y;
+    const long long line = blockIdx.x;
+    const long long T = TrivialT ? 1 : Targ;
+    const long long leadingIdx = line / T;
+    const long long trailingIdx = line % T;
+    const int workingStart = blockIdx.y * DB;
+    const long long baseIn = (leadingIdx * (long long)D * T + trailingIdx) * 3 + ch;
+    const long long strideIn = T * 3;
+
+    for (int i = ty; i < SW; i += blockDim.y)
+    {
+        const int workingIdx = workingStart * S + i - K / 2;
+        sm[i * 3 + ch] = (workingIdx >= 0 && workingIdx < D)
+                               ? Dw1dPair<E>::to_f(x[baseIn + (long long)workingIdx * strideIn])
+                               : 0.f;
+    }
+    __syncthreads();
+
+    const int o0 = ty * RX;
+    if (workingStart + o0 >= Dout)
+        return;
+    float acc[RX] = {};
+    for (int kx = 0; kx < K; ++kx)
+    {
+        const float wv = Dw1dPair<E>::to_f(w[(long long)kx * 3 + ch]);
+#pragma unroll
+        for (int rx = 0; rx < RX; ++rx)
+            acc[rx] = fmaf(sm[((o0 + rx) * S + kx) * 3 + ch], wv, acc[rx]);
+    }
+
+    const long long baseOut = (leadingIdx * (long long)Dout * T + trailingIdx) * 3 + ch;
+#pragma unroll
+    for (int rx = 0; rx < RX; ++rx)
+    {
+        const int workingIdx = workingStart + o0 + rx;
+        if (workingIdx < Dout)
+            out[baseOut + (long long)workingIdx * strideIn] = Dw1dPair<E>::from_f(acc[rx]);
+    }
+}
+
+template <int S, typename E>
+static void dispatch_smem_scalar_c3(int k, const E *x, const E *w, E *o, Dw1dExtents e,
+                                    cudaStream_t stream)
+{
+    constexpr int RX = dw1d_rx_for_s(S);
+    const int dbf = dw1d_dbf(e.dout, RX);
+    const int db = dbf * RX;
+    const int sw = (db - 1) * S + k;
+    dim3 grid((unsigned)e.lines, (e.dout + db - 1) / db);
+    dim3 block(3, dbf);
+    const size_t smem = (size_t)sw * 3 * sizeof(float);
+    if (e.t == 1)
+        dw1d_scalar_c3<S, true><<<grid, block, smem, stream>>>(x, w, o, k, e.dwork, e.dout, e.t);
+    else
+        dw1d_scalar_c3<S, false><<<grid, block, smem, stream>>>(x, w, o, k, e.dwork, e.dout, e.t);
+}
+
 // ---- launch dispatch -------------------------------------------------------
 // Each dispatcher is templated on <C, D, RX[, G]> and derives the per-block tiles
 // (CBF/CBH via dw1d_cbf/cbh, DBF via dw1d_dbf) at compile time, so the caller only
@@ -395,9 +460,9 @@ static void dispatch_smem_f32_cd(int k, const float *x, const float *w, float *o
             // but the kernel only cares whether it is 1.
             const int targ = axis == Dw1dAxis::W ? 1 : (axis == Dw1dAxis::H ? D : D * D);
             if (targ == 1)
-                dw1d_f32<K, RX, CBF, DBF, 1, true><<<g, b, 0, stream>>>(x, w, o, C, D, D, targ);
+                dw1d_f32<K, RX, CBF, DBF, 1, true><<<g, b, 0, stream>>>(x, w, o, C, D, D, targ, (long long)N * D);
             else
-                dw1d_f32<K, RX, CBF, DBF, 1, false><<<g, b, 0, stream>>>(x, w, o, C, D, D, targ);
+                dw1d_f32<K, RX, CBF, DBF, 1, false><<<g, b, 0, stream>>>(x, w, o, C, D, D, targ, (long long)N * D);
         }
         else
             dispatch_smem_f32_cd<C, D, RX, K + 2, Khi>(k, x, w, o, N, stream, axis);
@@ -423,13 +488,14 @@ static void dispatch_smem_f32_dbf(int k, const float *x, const float *w, float *
             constexpr int RX = dw1d_rx_for_s(S);
             constexpr int CBF = dw1d_cbf(C);
             constexpr int DB = DBF * RX; // positions per block along the working axis
-            dim3 g((unsigned)e.lines, (e.dout + DB - 1) / DB, C / CBF);
-            dim3 b(CBF, DBF);
+            constexpr int ROWS = C == 3 && S == 2 ? 2 : 1;
+            dim3 g((unsigned)((e.lines + ROWS - 1) / ROWS), (e.dout + DB - 1) / DB, C / CBF);
+            dim3 b(CBF, DBF, ROWS);
 
             if (e.t == 1)
-                dw1d_f32<K, RX, CBF, DBF, S, true><<<g, b, 0, stream>>>(x, w, o, C, e.dwork, e.dout, e.t);
+                dw1d_f32<K, RX, CBF, DBF, S, true, ROWS><<<g, b, 0, stream>>>(x, w, o, C, e.dwork, e.dout, e.t, e.lines);
             else
-                dw1d_f32<K, RX, CBF, DBF, S, false><<<g, b, 0, stream>>>(x, w, o, C, e.dwork, e.dout, e.t);
+                dw1d_f32<K, RX, CBF, DBF, S, false, ROWS><<<g, b, 0, stream>>>(x, w, o, C, e.dwork, e.dout, e.t, e.lines);
         }
         else
             dispatch_smem_f32_dbf<C, DBF, S, K + 2, Khi>(k, x, w, o, e, stream);
@@ -450,11 +516,17 @@ static void dispatch_smem_f32_c(int dbf, int k, const float *x, const float *w, 
     }
 }
 
-// Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
+// Select C=3 or walk C in 32-steps for a fixed (template) S.
 template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
 static void dispatch_smem_f32_cwalk_ext(int c, int k, const float *x, const float *w, float *o,
                                         Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
 {
+    if (c == 3)
+    {
+        const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
+        dispatch_smem_f32_c<3, Klo, Khi, S>(dbf, k, x, w, o, e, stream);
+        return;
+    }
     if constexpr (C <= Chi)
     {
         if (c == C)
@@ -608,6 +680,11 @@ template <int Klo, int Khi, int S, int G, int C = DW1D_C_STEP, int Chi = DW1D_C_
 static void dispatch_smem_pipe_h2_cwalk_ext(int c, int k, const E *x, const E *w, E *o,
                                             Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
 {
+    if (c == 3)
+    {
+        dispatch_smem_scalar_c3<S>(k, x, w, o, e, stream);
+        return;
+    }
     if constexpr (C <= Chi)
     {
         if (c == C)

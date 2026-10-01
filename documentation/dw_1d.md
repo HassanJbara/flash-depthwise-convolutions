@@ -15,7 +15,7 @@ variants live in `dw_1d_alt.cuh`.
 ## Build / run
 
 | | |
-|---|---|
+| --- | --- |
 | single-TU harness (fastest loop, no slices) | `nvcc -arch=sm_89 -O3 --use_fast_math -I. -DNVAL=8 -DKVAL=9 -DCVAL=64 csrc/main_rect.cu -o /tmp/rect` (~10 s; `-DUSE_H2` fp16, `-DUSE_SQUARE` square wrapper) |
 | run it | `/tmp/rect <check\|bench\|dump> H W Z axis S iters warmup` (Z=0 => 2D; axis 0=W 1=H 2=Z) |
 | sliced harness | `make -j$(nproc)` -> `./build/dwtest [K D iters warmup]` (no args = K sweep 3..D step 4) |
@@ -23,6 +23,33 @@ variants live in `dw_1d_alt.cuh`.
 
 Pinning both K bounds and both C bounds (`dispatch_smem_f32<K,K,C,C>`) collapses the instantiation
 tree to a single point — that is what makes the single-TU harness compile in seconds.
+
+## C=3 support and fast iteration
+
+Standalone forward, backward, transposed, and fused W->H passes support C=3 for fp32, fp16,
+and bf16 as a separate specialization alongside the existing C=32,64,... channel walk;
+`DW1D_C_STEP` remains 32. The fp16/bf16 standalone passes use scalar C=3 paths rather than
+interpreting adjacent channels as pairs. Backward accumulates dW in fp32 scratch before casting
+to the input dtype. Fused W->H reuses the standalone passes over slabs, including in 3D mode.
+The C=3, stride-2 forward specialization processes two folded lines per block; other strides
+retain the one-line layout.
+
+To build and test one K and one stride without compiling the full matrix:
+
+```sh
+DW1D_K_MIN=9 DW1D_K_MAX=9 DW1D_C_MAX=3 DW1D_S_VALUES=2 MAX_JOBS=4 python setup.py build_ext --inplace
+python -m pytest tests/test_integration.py -q -k 'forward_c3 and s2'
+```
+
+`DW1D_S_VALUES` defaults to `1 2 3 4`; a reduced build rejects omitted strides. Slice
+generation leaves unchanged outputs untouched, so rebuilding the same configuration reuses
+objects. This probe extension only supports its compiled K, stride, and channel range; rebuild
+with normal defaults before using other shapes.
+
+Further C=3 tuning can wait for a separate profiling pass. On the L40S with K=9/S=2,
+CUDA Graph replay took about 7.4 us for `[16,128,128,3]` and 690 us for
+`[128,256,256,3]` (151 MB of input plus output). `ncu` performance counters were unavailable
+to the unprivileged process, so the large-shape bottleneck is not yet identified.
 
 ## Kernels
 
@@ -53,7 +80,7 @@ dims fold onto `grid.x`:
 `dw1d_extents(spatial, rank, axis, S, N)`:
 
 | pass | `dwork` | `dout` | `t` = extents AFTER the axis | `lines` |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | 2D W | W | (W-1)/S+1 | 1 | N*H |
 | 2D H | H | (H-1)/S+1 | W | N*W |
 | 3D Z | Z | (Z-1)/S+1 | H*W | N*H*W |
@@ -92,11 +119,11 @@ phase (∝K) de-saturates DRAM.
 ## Pipeline crossover at K≈113 (L4-era, GB/s)
 
 | K | smem_f32 GB/s | pipe_f32 GB/s |
-|-----|------|------|
-| 95  | 200  | **229** |
-| 107 | 188  | **216** |
-| 111 | 183  | **210** |
-| 115 | 179  | **190** |
+| ----- | ------ | ------ |
+| 95 | 200 | **229** |
+| 107 | 188 | **216** |
+| 111 | 183 | **210** |
+| 115 | 179 | **190** |
 | 119 | **174** | 167 |
 | 127 | **168** | 131 |
 

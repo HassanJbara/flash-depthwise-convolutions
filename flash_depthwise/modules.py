@@ -135,9 +135,11 @@ class SeparableDepthwiseConv3d(torch.nn.Module):
         fused: bool = False,
         stride: int = 1,
         antialias: int = 0,
+        checkpoint: bool = False,
     ):
         super().__init__()
         self.fused = fused
+        self.checkpoint = checkpoint
         self.conv_w, self.conv_h, self.conv_d = (
             DepthwiseConv1d(channels, kernel_size, axis, stride, antialias)
             for axis in range(3)
@@ -149,9 +151,9 @@ class SeparableDepthwiseConv3d(torch.nn.Module):
         if not x.is_contiguous():
             x = x.contiguous()
         x = _autocast_input(x)
+        fn_hw = None
         if self.fused:
-            fn = _lookup(_FUSED_FORWARD_FUNCS, x.dtype)
-            x = fn(
+            fn_hw = lambda x: _lookup(_FUSED_FORWARD_FUNCS, x.dtype)(
                 x,
                 self.conv_w.taps(x.dtype),
                 self.conv_h.taps(x.dtype),
@@ -160,6 +162,14 @@ class SeparableDepthwiseConv3d(torch.nn.Module):
                 self.conv_h.stride,
             )
         else:
-            x = self.conv_h(self.conv_w(x))
-        x = self.conv_d(x)
+            fn_hw = lambda x: self.conv_h(self.conv_w(x))
+
+        fn = lambda x: self.conv_d(fn_hw(x))
+        if self.checkpoint:
+            fn = torch.utils.checkpoint.checkpoint(
+                use_reentrant=False,
+                preserve_rng_state=False,
+            )(fn)
+
+        x = fn(x)
         return x.permute(0, 4, 1, 2, 3)
