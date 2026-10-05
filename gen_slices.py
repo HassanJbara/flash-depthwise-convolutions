@@ -67,6 +67,7 @@ class Family:
     cwalk_extra: list[str]  # extra template args after <Klo, Khi, S>
     params: list[tuple[str, str]]  # (type, name) tensor params, in call order
     mt_name: str  # dispatch_*_mt function name
+    s_values: tuple[int, ...] | None = None
 
 
 FAMILIES = [
@@ -81,6 +82,17 @@ FAMILIES = [
         mt_name="dispatch_smem_f32_mt",
     ),
     Family(
+        key="fwd_causal_f32",
+        file_prefix="slice_causal_f32",
+        func_prefix="dw1d_causal_f32_slice",
+        header="../kernels/dw_1d.cuh",
+        cwalk="dispatch_smem_f32_causal_cwalk",
+        cwalk_extra=[],
+        params=[("const float *", "x"), ("const float *", "w"), ("float *", "o")],
+        mt_name="dispatch_smem_f32_causal_mt",
+        s_values=(1,),
+    ),
+    Family(
         key="fwd_h2",
         file_prefix="slice_h2",
         func_prefix="dw1d_pipe_h2_slice",
@@ -89,6 +101,17 @@ FAMILIES = [
         cwalk_extra=["GVAL"],
         params=[("const half *", "x"), ("const half *", "w"), ("half *", "o")],
         mt_name="dispatch_smem_pipe_h2_mt",
+    ),
+    Family(
+        key="fwd_causal_h2",
+        file_prefix="slice_causal_h2",
+        func_prefix="dw1d_causal_h2_slice",
+        header="../kernels/dw_1d.cuh",
+        cwalk="dispatch_smem_pipe_h2_causal_cwalk",
+        cwalk_extra=["GVAL"],
+        params=[("const half *", "x"), ("const half *", "w"), ("half *", "o")],
+        mt_name="dispatch_smem_pipe_h2_causal_mt",
+        s_values=(1,),
     ),
     Family(
         key="back_fused_f32",
@@ -127,6 +150,28 @@ FAMILIES = [
         mt_name="dispatch_dX_f32_mt",
     ),
     Family(
+        key="back_dX_causal_f32",
+        file_prefix="slice_back_dX_causal_f32",
+        func_prefix="dw1d_dX_causal_f32_slice",
+        header="../kernels/dw_1d_back.cuh",
+        cwalk="dispatch_dX_f32_causal_cwalk",
+        cwalk_extra=[],
+        params=[("const float *", "w"), ("const float *", "v"), ("float *", "dX")],
+        mt_name="dispatch_dX_f32_causal_mt",
+        s_values=(1,),
+    ),
+    Family(
+        key="back_dW_causal_f32",
+        file_prefix="slice_back_dW_causal_f32",
+        func_prefix="dw1d_dW_causal_f32_slice",
+        header="../kernels/dw_1d_back.cuh",
+        cwalk="dispatch_dW_f32_r_causal_cwalk",
+        cwalk_extra=["16"],
+        params=[("const float *", "x"), ("const float *", "v"), ("float *", "dW")],
+        mt_name="dispatch_dW_f32_r_causal_mt",
+        s_values=(1,),
+    ),
+    Family(
         key="back_fused_h2",
         file_prefix="slice_back_h2",
         func_prefix="dw1d_fused_back_h2_slice",
@@ -162,6 +207,28 @@ FAMILIES = [
         params=[("const half *", "w"), ("const half *", "v"), ("half *", "dX")],
         mt_name="dispatch_dX_h2_mt",
     ),
+    Family(
+        key="back_dX_causal_h2",
+        file_prefix="slice_back_dX_causal_h2",
+        func_prefix="dw1d_dX_causal_h2_slice",
+        header="../kernels/dw_1d_back.cuh",
+        cwalk="dispatch_dX_h2_causal_cwalk",
+        cwalk_extra=[],
+        params=[("const half *", "w"), ("const half *", "v"), ("half *", "dX")],
+        mt_name="dispatch_dX_h2_causal_mt",
+        s_values=(1,),
+    ),
+    Family(
+        key="back_dW_causal_h2",
+        file_prefix="slice_back_dW_causal_h2",
+        func_prefix="dw1d_dW_causal_h2_slice",
+        header="../kernels/dw_1d_back.cuh",
+        cwalk="dispatch_dW_h2_r_causal_cwalk",
+        cwalk_extra=["16"],
+        params=[("const half *", "x"), ("const half *", "v"), ("float *", "dW")],
+        mt_name="dispatch_dW_h2_r_causal_mt",
+        s_values=(1,),
+    ),
 ]
 
 
@@ -176,12 +243,20 @@ def _bf16_twin(fam: Family) -> Family:
         cwalk_extra=fam.cwalk_extra,
         params=[(t.replace("half", "__nv_bfloat16"), n) for t, n in fam.params],
         mt_name=fam.mt_name,
+        s_values=fam.s_values,
     )
 
 
 FAMILIES += [_bf16_twin(f) for f in FAMILIES if f.key.endswith("h2")]
 
-FWD_KEYS = {"fwd_f32", "fwd_h2", "fwd_bf16"}
+FWD_KEYS = {
+    "fwd_f32",
+    "fwd_causal_f32",
+    "fwd_h2",
+    "fwd_bf16",
+    "fwd_causal_h2",
+    "fwd_causal_bf16",
+}
 
 
 def slice_fn_name(fam: Family, s: int, bucket: int) -> str:
@@ -225,6 +300,8 @@ def gen_slice_files(config: BuildConfig) -> list[pathlib.Path]:
     written = []
     for fam in FAMILIES:
         for s in config.s_values:
+            if fam.s_values is not None and s not in fam.s_values:
+                continue
             for bucket, klo, khi in config.k_buckets:
                 targs = ", ".join([str(klo), str(khi), str(s)] + fam.cwalk_extra)
                 fn = slice_fn_name(fam, s, bucket)
@@ -259,6 +336,8 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
     for fam in families:
         lines.append(f"// -- {fam.key} --\n")
         for s in config.s_values:
+            if fam.s_values is not None and s not in fam.s_values:
+                continue
             for bucket, _, _ in config.k_buckets:
                 fn = slice_fn_name(fam, s, bucket)
                 lines.append(
@@ -280,7 +359,10 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
         lines.append(
             "    const Dw1dExtents e = dw1d_extents(spatial, rank, (int)axis, s, N);\n"
         )
-        for i, s in enumerate(config.s_values):
+        strides = [
+            s for s in config.s_values if fam.s_values is None or s in fam.s_values
+        ]
+        for i, s in enumerate(strides):
             branch = "if" if i == 0 else "else if"
             lines.append(f"    {branch} (s == {s})\n")
             lines.append("    {\n")

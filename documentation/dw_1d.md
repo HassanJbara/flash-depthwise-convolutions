@@ -4,6 +4,27 @@ Op: 1D depthwise conv along ONE spatial axis of an NHWC tensor (2D `x[N][H][W][C
 `x[N][Z][H][W][C]`), weights `w[K][C]`, odd K in [3,127], same-style padding (`pad = K/2`), stride
 `S` in {1,2,3,4}. Spatial extents are independent — nothing requires `H==W`.
 
+## Causal 1D forward
+
+`flash_depthwise.ops.dw_1d_causal(x, w)` takes contiguous `x[N,L,C]` and `w[K,C]` and returns
+`[N,L,C]`. It inserts a zero-copy singleton height dimension internally and uses the existing
+W-axis FP32 tiles. For output position `t`, tap `k` reads `x[t+k-(K-1)]`, with out-of-range
+positions zero-filled. The weight order matches grouped `F.conv1d` with `padding=K-1` and
+the output cropped to `L`.
+
+FP32, FP16, and BF16 are supported with odd K in the compiled range, stride 1, and the existing
+C=3 or multiple-of-32 channel counts. Backward computes both input and weight gradients using
+separate causal dX/dW kernels. The 16-bit paths accumulate in FP32 and cast dW once after its
+FP32 reduction. There is no bias or packed-sequence boundary handling yet; separate batch rows
+cannot mix, but concatenated documents in a single row can.
+Keep tokens in NLC order to avoid a layout copy; ordinary contiguous NCL input requires a real
+transpose copy.
+
+For reproducible matched-shape timings, run `bench_causal.py` once per `--impl torch|causal|raw`
+and `--dtype float32|float16|bfloat16` in separate processes. The benchmark is bias-free;
+the BF16, bias-enabled `C=756` example in `play.ipynb` remains a different workload because
+this kernel does not support that channel count or bias yet.
+
 > **The tables below were recorded on an L4 (300 GB/s, 48 MB L2); the current box is an L40S
 > (864 GB/s, 96 MB L2).** Absolute GB/s and the "% of roofline" conclusions have not been
 > re-measured there. Ratios and crossovers should hold; the absolutes do not.

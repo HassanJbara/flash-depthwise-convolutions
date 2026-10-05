@@ -18,6 +18,7 @@ from flash_depthwise.modules import DepthwiseConv1d
 from flash_depthwise.ops import (
     dw_1d,
     dw_1d_bf16,
+    dw_1d_causal,
     dw_1d_fused,
     dw_1d_fused_bf16,
     dw_1d_fused_half,
@@ -46,6 +47,18 @@ def ref_dw1d(x_nhwc, w_kc, axis, stride):
         weight = wt.reshape(c, 1, k, 1)
         out = F.conv2d(x, weight, stride=(stride, 1), padding=(k // 2, 0), groups=c)
     return out.permute(0, 2, 3, 1).contiguous()
+
+
+def ref_dw1d_causal(x_nlc, w_kc):
+    n, length, channels = x_nlc.shape
+    k = w_kc.shape[0]
+    out = F.conv1d(
+        x_nlc.transpose(1, 2).contiguous(),
+        w_kc.t().contiguous().unsqueeze(1),
+        padding=k - 1,
+        groups=channels,
+    )[..., :length]
+    return out.transpose(1, 2)
 
 
 def ref_dw1d_transposed(x_nhwc, w_kc, axis, stride, output_padding=0):
@@ -105,6 +118,93 @@ def blur_weight_reference(w, antialias):
 
 
 SHAPES = [(2, 64, 64), (2, 64, 32), (2, 32, 64), (2, 128, 7), (2, 7, 128), (2, 40, 72)]
+
+
+@pytest.mark.parametrize("k", [3, 9, 63, 127], ids=["k3", "k9", "k63", "k127"])
+@pytest.mark.parametrize("channels", [3, 32, 64])
+@pytest.mark.parametrize("length", [1, 7, 63, 127, 128, 129, 257])
+def test_causal_forward(length, channels, k):
+    x = torch.randn(2, length, channels, device=DEV)
+    w = torch.randn(k, channels, device=DEV)
+    got = dw_1d_causal(x, w)
+    expected = ref_dw1d_causal(x, w)
+    assert got.shape == x.shape
+    assert torch.allclose(got, expected, rtol=1e-4, atol=1e-4), (
+        (got - expected).abs().max()
+    )
+
+
+def test_causal_large_channels():
+    x = torch.randn(1, 129, 256, device=DEV)
+    w = torch.randn(127, 256, device=DEV)
+    assert torch.allclose(
+        dw_1d_causal(x, w), ref_dw1d_causal(x, w), rtol=1e-4, atol=1e-4
+    )
+
+
+@pytest.mark.parametrize("k", [3, 9, 63, 127], ids=["k3", "k9", "k63", "k127"])
+@pytest.mark.parametrize("channels", [3, 32, 64])
+@pytest.mark.parametrize("length", [1, 7, 129])
+def test_causal_backward(length, channels, k):
+    x = torch.randn(2, length, channels, device=DEV, requires_grad=True)
+    w = torch.randn(k, channels, device=DEV, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_()
+    w_ref = w.detach().clone().requires_grad_()
+    grad = torch.randn_like(x)
+
+    dw_1d_causal(x, w).backward(grad)
+    ref_dw1d_causal(x_ref, w_ref).backward(grad)
+    assert torch.allclose(x.grad, x_ref.grad, rtol=1e-4, atol=1e-4), (
+        (x.grad - x_ref.grad).abs().max()
+    )
+    assert torch.allclose(w.grad, w_ref.grad, rtol=1e-3, atol=1e-3), (
+        (w.grad - w_ref.grad).abs().max()
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("k", [3, 9, 63, 127], ids=["k3", "k9", "k63", "k127"])
+@pytest.mark.parametrize("channels", [3, 32, 64])
+@pytest.mark.parametrize("length", [1, 7, 129])
+def test_causal_16bit(length, channels, k, dtype):
+    x = torch.randn(1 if length == 1 else 2, length, channels, device=DEV, dtype=dtype, requires_grad=True)
+    w = torch.randn(k, channels, device=DEV, dtype=dtype, requires_grad=True)
+    x_ref = x.detach().float().requires_grad_()
+    w_ref = w.detach().float().requires_grad_()
+    grad = torch.randn_like(x)
+
+    got = dw_1d_causal(x, w)
+    expected = ref_dw1d_causal(x_ref, w_ref)
+    assert got.shape == x.shape and got.dtype == dtype
+    tolerance = 1e-2 if dtype == torch.float16 else 5e-2
+    assert (got.float() - expected).abs().max() / expected.abs().max().clamp_min(1) < tolerance
+
+    got.backward(grad)
+    expected.backward(grad.float())
+    x_grad, ref_x_grad = x.grad, x_ref.grad
+    w_grad, ref_w_grad = w.grad, w_ref.grad
+    assert x_grad is not None and ref_x_grad is not None
+    assert w_grad is not None and ref_w_grad is not None
+    assert (x_grad.float() - ref_x_grad).abs().max() / ref_x_grad.abs().max().clamp_min(1) < tolerance
+    assert (w_grad.float() - ref_w_grad).abs().max() / ref_w_grad.abs().max().clamp_min(1) < tolerance
+
+
+def test_causal_no_future_leak():
+    x = torch.randn(2, 129, 64, device=DEV)
+    w = torch.randn(9, 64, device=DEV)
+    modified = x.clone()
+    modified[:, 65:] += 10
+    assert torch.equal(dw_1d_causal(x, w)[:, :65], dw_1d_causal(modified, w)[:, :65])
+
+
+def test_causal_invalid_input():
+    x = torch.randn(2, 7, 32, device=DEV)
+    with pytest.raises(ValueError, match="shape"):
+        dw_1d_causal(x.unsqueeze(1), torch.randn(9, 32, device=DEV))
+    with pytest.raises(RuntimeError, match="C must be"):
+        dw_1d_causal(x[..., :4], torch.randn(9, 4, device=DEV))
+    with pytest.raises(RuntimeError, match="K must be odd"):
+        dw_1d_causal(x, torch.randn(8, 32, device=DEV))
 
 
 @pytest.mark.parametrize("stride", [2, 3])

@@ -384,7 +384,7 @@ static void dispatch_fused_back_f32(int k, const float *x, const float *w, const
 // reuses it across the chunk's KC taps: shared loads drop from K*RX to (K/KC)*(RX+KC-1) (~3x @KC=8).
 // The rolling [KC][CB] dwp keeps smem small (2 blocks/SM up to K=127). The register window is
 // clamped to SW-1 so the trailing partial chunk never reads OOB (those lanes feed kx>=K, unused).
-template <int K, int RX, int CB, int DBT, int KC, int S, bool TrivialT>
+template <int K, int RX, int CB, int DBT, int KC, int S, bool TrivialT, bool Causal = false>
 __global__ void dw1d_dW_f32_r(const float *__restrict__ x, const float *__restrict__ v,
                               float *__restrict__ dW, int C, int D, int Dout, int Targ)
 {
@@ -401,7 +401,7 @@ __global__ void dw1d_dW_f32_r(const float *__restrict__ x, const float *__restri
         T = 1;
     else
         T = Targ;
-    const int r = K / 2;
+    constexpr int r = Causal ? K - 1 : K / 2;
     const int ch = threadIdx.x;
     const int c = blockIdx.z * CB + ch;
     const int tx = threadIdx.y;
@@ -464,7 +464,7 @@ __global__ void dw1d_dW_f32_r(const float *__restrict__ x, const float *__restri
     }
 }
 
-template <int C, int DBF, int S, int KC = 16, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX>
+template <int C, int DBF, int S, int KC = 16, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, bool Causal = false>
 static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, Dw1dExtents e, cudaStream_t stream = 0,
                               Dw1dAxis axis = Dw1dAxis::W)
 {
@@ -487,19 +487,19 @@ static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, 
             const size_t smem = (size_t)(SW + DB + KCc) * CBF * sizeof(float);
             if (e.t == 1)
             {
-                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, true>,
+                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, true, Causal>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, true><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
+                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, true, Causal><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, false>,
+                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, false, Causal>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, false><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
+                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, false, Causal><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
             }
         }
         else
-            dispatch_dW_f32_r<C, DBF, S, KC, K + 2, Khi>(k, x, v, dW, e, stream, axis);
+            dispatch_dW_f32_r<C, DBF, S, KC, K + 2, Khi, Causal>(k, x, v, dW, e, stream, axis);
     }
 }
 
@@ -509,7 +509,7 @@ static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, 
 // can be gathered directly from a v window without ever touching x or a reversed-weight copy
 // of w. At S=1 (hardcoded by the dispatcher below; the kernel stays generic over S) this
 // collapses to the textbook sum_kx v[ipos-kx+r]*w[kx], addressed through the v window below.
-template <int K, int RX, int CB, int DBT, int S, bool TrivialT>
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT, bool Causal = false>
 __global__ void dw1d_dX_f32(const float *__restrict__ w, const float *__restrict__ v,
                             float *__restrict__ dX, int C, int D, int Dout, int Targ)
 {
@@ -526,7 +526,7 @@ __global__ void dw1d_dX_f32(const float *__restrict__ w, const float *__restrict
         T = 1;
     else
         T = Targ;
-    const int r = K / 2;
+    constexpr int r = Causal ? K - 1 : K / 2;
     const int ch = threadIdx.x;
     const int c = blockIdx.z * CB + ch;
     const int tx = threadIdx.y;
@@ -604,7 +604,7 @@ __global__ void dw1d_dX_f32(const float *__restrict__ w, const float *__restrict
     }
 }
 
-template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX>
+template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, bool Causal = false>
 static void dispatch_dX_f32(int k, const float *w, const float *v, float *dX, Dw1dExtents e,
                             cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
 {
@@ -619,37 +619,37 @@ static void dispatch_dX_f32(int k, const float *w, const float *v, float *dX, Dw
             dim3 b(CBF, DBF);
             dim3 g((unsigned)e.lines, (D + DB - 1) / DB, C / CBF);
             if (e.t == 1)
-                dw1d_dX_f32<K, RX, CBF, DBF, S, true><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
+                dw1d_dX_f32<K, RX, CBF, DBF, S, true, Causal><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
             else
-                dw1d_dX_f32<K, RX, CBF, DBF, S, false><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
+                dw1d_dX_f32<K, RX, CBF, DBF, S, false, Causal><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
         }
         else
-            dispatch_dX_f32<C, DBF, S, K + 2, Khi>(k, w, v, dX, e, stream, axis);
+            dispatch_dX_f32<C, DBF, S, K + 2, Khi, Causal>(k, w, v, dX, e, stream, axis);
     }
 }
 
-template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX>
+template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, bool Causal = false>
 static void dispatch_dX_f32_c(int dbf, int k, const float *w, const float *v, float *dX, Dw1dExtents e,
                               cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_dX_f32<C, DBF, S, Klo, Khi>(k, w, v, dX, e, stream, axis);
+            dispatch_dX_f32<C, DBF, S, Klo, Khi, Causal>(k, w, v, dX, e, stream, axis);
         else
-            dispatch_dX_f32_c<C, Klo, Khi, S, DBF + 1, DBFhi>(dbf, k, w, v, dX, e, stream, axis);
+            dispatch_dX_f32_c<C, Klo, Khi, S, DBF + 1, DBFhi, Causal>(dbf, k, w, v, dX, e, stream, axis);
     }
 }
 
 // Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
-template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
+template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, bool Causal = false>
 static void dispatch_dX_f32_cwalk_ext(int c, int k, const float *w, const float *v, float *dX,
                                       Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
 {
     if (c == 3)
     {
         const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
-        dispatch_dX_f32_c<3, Klo, Khi, S>(dbf, k, w, v, dX, e, stream, axis);
+        dispatch_dX_f32_c<3, Klo, Khi, S, 1, TX, Causal>(dbf, k, w, v, dX, e, stream, axis);
         return;
     }
     if constexpr (C <= Chi)
@@ -659,11 +659,18 @@ static void dispatch_dX_f32_cwalk_ext(int c, int k, const float *w, const float 
             // dw1d_dX_f32 tiles blockIdx.y over the D (ipos) space, not Dout -- size DBF off
             // e.dwork so DB isn't ~S x too small under stride (was e.dout, inflating grid.y).
             const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
-            dispatch_dX_f32_c<C, Klo, Khi, S>(dbf, k, w, v, dX, e, stream, axis);
+            dispatch_dX_f32_c<C, Klo, Khi, S, 1, TX, Causal>(dbf, k, w, v, dX, e, stream, axis);
         }
         else
-            dispatch_dX_f32_cwalk_ext<Klo, Khi, S, C + DW1D_C_STEP, Chi>(c, k, w, v, dX, e, stream, axis);
+            dispatch_dX_f32_cwalk_ext<Klo, Khi, S, C + DW1D_C_STEP, Chi, Causal>(c, k, w, v, dX, e, stream, axis);
     }
+}
+
+template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
+static void dispatch_dX_f32_causal_cwalk_ext(int c, int k, const float *w, const float *v, float *dX,
+                                             Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
+{
+    dispatch_dX_f32_cwalk_ext<Klo, Khi, S, C, Chi, true>(c, k, w, v, dX, e, stream, axis);
 }
 
 // Any-shape entry; spatial[] convention as in dispatch_smem_f32_ext (dw_1d.cuh).
@@ -750,28 +757,28 @@ static void dispatch_fused_back_f32_ext(int c, const int *spatial, int rank, int
 }
 
 // -- register-tiled split-K dW (the tuned dW half; adaptive KC baked into the K-walk) --
-template <int C, int Klo, int Khi, int S, int KC = 16, int DBF = 1, int DBFhi = TX>
+template <int C, int Klo, int Khi, int S, int KC = 16, int DBF = 1, int DBFhi = TX, bool Causal = false>
 static void dispatch_dW_f32_r_c(int dbf, int k, const float *x, const float *v, float *dW, Dw1dExtents e,
                                 cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_dW_f32_r<C, DBF, S, KC, Klo, Khi>(k, x, v, dW, e, stream, axis);
+            dispatch_dW_f32_r<C, DBF, S, KC, Klo, Khi, Causal>(k, x, v, dW, e, stream, axis);
         else
-            dispatch_dW_f32_r_c<C, Klo, Khi, S, KC, DBF + 1, DBFhi>(dbf, k, x, v, dW, e, stream, axis);
+            dispatch_dW_f32_r_c<C, Klo, Khi, S, KC, DBF + 1, DBFhi, Causal>(dbf, k, x, v, dW, e, stream, axis);
     }
 }
 
 // Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
-template <int Klo, int Khi, int S, int KC, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
+template <int Klo, int Khi, int S, int KC, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, bool Causal = false>
 static void dispatch_dW_f32_r_cwalk_ext(int c, int k, const float *x, const float *v, float *dW,
                                         Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
 {
     if (c == 3)
     {
         const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
-        dispatch_dW_f32_r_c<3, Klo, Khi, S, KC>(dbf, k, x, v, dW, e, stream, axis);
+        dispatch_dW_f32_r_c<3, Klo, Khi, S, KC, 1, TX, Causal>(dbf, k, x, v, dW, e, stream, axis);
         return;
     }
     if constexpr (C <= Chi)
@@ -779,11 +786,18 @@ static void dispatch_dW_f32_r_cwalk_ext(int c, int k, const float *x, const floa
         if (c == C)
         {
             const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
-            dispatch_dW_f32_r_c<C, Klo, Khi, S, KC>(dbf, k, x, v, dW, e, stream, axis);
+            dispatch_dW_f32_r_c<C, Klo, Khi, S, KC, 1, TX, Causal>(dbf, k, x, v, dW, e, stream, axis);
         }
         else
-            dispatch_dW_f32_r_cwalk_ext<Klo, Khi, S, KC, C + DW1D_C_STEP, Chi>(c, k, x, v, dW, e, stream, axis);
+            dispatch_dW_f32_r_cwalk_ext<Klo, Khi, S, KC, C + DW1D_C_STEP, Chi, Causal>(c, k, x, v, dW, e, stream, axis);
     }
+}
+
+template <int Klo, int Khi, int S, int KC, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
+static void dispatch_dW_f32_r_causal_cwalk_ext(int c, int k, const float *x, const float *v, float *dW,
+                                               Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
+{
+    dispatch_dW_f32_r_cwalk_ext<Klo, Khi, S, KC, C, Chi, true>(c, k, x, v, dW, e, stream, axis);
 }
 
 // Any-shape entry; spatial[] convention as in dispatch_smem_f32_ext (dw_1d.cuh).
@@ -1193,7 +1207,7 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
 // (as float2, converted from the half2 smem) and reuse across the chunk's KC taps, so
 // shared LOADS drop from K*RX to (K/KC)*(RX+KC-1). The rolling [KC][CB] SoA partial (see below)
 // keeps smem small; v stays register-cached; the window index is clamped to SW-1.
-template <int K, int RX, int CB, int DBT, int KC, int S, bool TrivialT, typename E>
+template <int K, int RX, int CB, int DBT, int KC, int S, bool TrivialT, typename E, bool Causal = false>
 __launch_bounds__(CB *DBT, 2) // guarantee >=2 blocks/SM (cap regs to 65536/(512*2)=64): the staged xr[]
     __global__ void dw1d_dW_h2_r(const E *__restrict__ x, const E *__restrict__ v,
                                  float *__restrict__ dW, int C, int D, int Dout, int Targ)
@@ -1219,7 +1233,7 @@ __launch_bounds__(CB *DBT, 2) // guarantee >=2 blocks/SM (cap regs to 65536/(512
         T = 1;
     else
         T = Targ;
-    const int r = K / 2;
+    constexpr int r = Causal ? K - 1 : K / 2;
     const int Ch = C / 2;
     const int ch = threadIdx.x;
     const int c = blockIdx.z * CB + ch;
@@ -1353,7 +1367,7 @@ static void dispatch_fused_back_h2(int k, const E *x, const E *w, const E *v,
     }
 }
 
-template <int C, int DBF, int S, int KC = 16, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E>
+template <int C, int DBF, int S, int KC = 16, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E, bool Causal = false>
 static void dispatch_dW_h2_r(int k, const E *x, const E *v, float *dW, Dw1dExtents e, cudaStream_t stream = 0,
                              Dw1dAxis axis = Dw1dAxis::W)
 {
@@ -1386,24 +1400,24 @@ static void dispatch_dW_h2_r(int k, const E *x, const E *v, float *dW, Dw1dExten
             const size_t smem = (size_t)((SW + DB) * CBH) * sizeof(typename Dw1dPair<E>::P) + (size_t)(KCc * CBH) * sizeof(float2);
             if (e.t == 1)
             {
-                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, true, E>,
+                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, true, E, Causal>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, true, E><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
+                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, true, E, Causal><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, false, E>,
+                cudaFuncSetAttribute(dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, false, E, Causal>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, false, E><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
+                dw1d_dW_h2_r<K, RX, CBH, DBF, KCc, S, false, E, Causal><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
             }
         }
         else
-            dispatch_dW_h2_r<C, DBF, S, KC, K + 2, Khi>(k, x, v, dW, e, stream, axis);
+            dispatch_dW_h2_r<C, DBF, S, KC, K + 2, Khi, E, Causal>(k, x, v, dW, e, stream, axis);
     }
 }
 
 // ---- dX, dedicated gather kernel, h2 (see dw1d_dX_f32 for the derivation) ---------------
-template <int K, int RX, int CB, int DBT, int S, bool TrivialT, typename E>
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT, typename E, bool Causal = false>
 __global__ void dw1d_dX_h2(const E *__restrict__ w, const E *__restrict__ v,
                            E *__restrict__ dX, int C, int D, int Dout, int Targ)
 {
@@ -1422,7 +1436,7 @@ __global__ void dw1d_dX_h2(const E *__restrict__ w, const E *__restrict__ v,
         T = 1;
     else
         T = Targ;
-    const int r = K / 2;
+    constexpr int r = Causal ? K - 1 : K / 2;
     const int Ch = C / 2;
     const int ch = threadIdx.x;
     const int c = blockIdx.z * CB + ch;
@@ -1504,7 +1518,7 @@ __global__ void dw1d_dX_h2(const E *__restrict__ w, const E *__restrict__ v,
     }
 }
 
-template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E>
+template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E, bool Causal = false>
 static void dispatch_dX_h2(int k, const E *w, const E *v, E *dX, Dw1dExtents e,
                            cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
 {
@@ -1519,16 +1533,16 @@ static void dispatch_dX_h2(int k, const E *w, const E *v, E *dX, Dw1dExtents e,
             dim3 b(CBH, DBF);
             dim3 g((unsigned)e.lines, (D + DB - 1) / DB, (C / 2) / CBH);
             if (e.t == 1)
-                dw1d_dX_h2<K, RX, CBH, DBF, S, true, E><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
+                dw1d_dX_h2<K, RX, CBH, DBF, S, true, E, Causal><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
             else
-                dw1d_dX_h2<K, RX, CBH, DBF, S, false, E><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
+                dw1d_dX_h2<K, RX, CBH, DBF, S, false, E, Causal><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
         }
         else
-            dispatch_dX_h2<C, DBF, S, K + 2, Khi>(k, w, v, dX, e, stream, axis);
+            dispatch_dX_h2<C, DBF, S, K + 2, Khi, E, Causal>(k, w, v, dX, e, stream, axis);
     }
 }
 
-template <int S, bool TrivialT, bool DoDX, bool DoDW, typename E>
+template <int S, bool TrivialT, bool DoDX, bool DoDW, typename E, bool Causal = false>
 __global__ void dw1d_back_scalar_c3(const E *__restrict__ x, const E *__restrict__ w,
                                     const E *__restrict__ v, float *__restrict__ dW,
                                     E *__restrict__ dX, int K, int D, int Dout, int Targ)
@@ -1564,7 +1578,7 @@ __global__ void dw1d_back_scalar_c3(const E *__restrict__ x, const E *__restrict
                 float acc = 0.f;
                 for (int kx = 0; kx < K; ++kx)
                 {
-                    const int source = pos + K / 2 - kx;
+                    const int source = pos + (Causal ? K - 1 : K / 2) - kx;
                     if (source >= 0 && source % S == 0 && source / S < Dout)
                         acc = fmaf(Dw1dPair<E>::to_f(v[vbase + (long long)(source / S) * pitch]),
                                    Dw1dPair<E>::to_f(w[kx * 3 + ch]), acc);
@@ -1579,7 +1593,7 @@ __global__ void dw1d_back_scalar_c3(const E *__restrict__ x, const E *__restrict
                 const float vv = Dw1dPair<E>::to_f(v[vbase + (long long)pos * pitch]);
                 for (int kx = 0; kx < K; ++kx)
                 {
-                    const int source = pos * S + kx - K / 2;
+                    const int source = pos * S + kx - (Causal ? K - 1 : K / 2);
                     if (source >= 0 && source < D)
                         atomicAdd(&dwp[kx * 3 + ch], vv * Dw1dPair<E>::to_f(x[xbase + (long long)source * pitch]));
                 }
@@ -1595,7 +1609,7 @@ __global__ void dw1d_back_scalar_c3(const E *__restrict__ x, const E *__restrict
     }
 }
 
-template <int S, bool DoDX, bool DoDW, typename E>
+template <int S, bool DoDX, bool DoDW, typename E, bool Causal = false>
 static void dispatch_back_scalar_c3(int k, const E *x, const E *w, const E *v, float *dW,
                                     E *dX, Dw1dExtents e, cudaStream_t stream)
 {
@@ -1607,32 +1621,32 @@ static void dispatch_back_scalar_c3(int k, const E *x, const E *w, const E *v, f
     dim3 block(3, dbf);
     const size_t smem = DoDW ? (size_t)k * 3 * sizeof(float) : 0;
     if (e.t == 1)
-        dw1d_back_scalar_c3<S, true, DoDX, DoDW><<<grid, block, smem, stream>>>(x, w, v, dW, dX, k, e.dwork, e.dout, e.t);
+        dw1d_back_scalar_c3<S, true, DoDX, DoDW, E, Causal><<<grid, block, smem, stream>>>(x, w, v, dW, dX, k, e.dwork, e.dout, e.t);
     else
-        dw1d_back_scalar_c3<S, false, DoDX, DoDW><<<grid, block, smem, stream>>>(x, w, v, dW, dX, k, e.dwork, e.dout, e.t);
+        dw1d_back_scalar_c3<S, false, DoDX, DoDW, E, Causal><<<grid, block, smem, stream>>>(x, w, v, dW, dX, k, e.dwork, e.dout, e.t);
 }
 
-template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, typename E>
+template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, typename E, bool Causal = false>
 static void dispatch_dX_h2_c(int dbf, int k, const E *w, const E *v, E *dX, Dw1dExtents e,
                              cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_dX_h2<C, DBF, S, Klo, Khi>(k, w, v, dX, e, stream, axis);
+            dispatch_dX_h2<C, DBF, S, Klo, Khi, E, Causal>(k, w, v, dX, e, stream, axis);
         else
-            dispatch_dX_h2_c<C, Klo, Khi, S, DBF + 1, DBFhi>(dbf, k, w, v, dX, e, stream, axis);
+            dispatch_dX_h2_c<C, Klo, Khi, S, DBF + 1, DBFhi, E, Causal>(dbf, k, w, v, dX, e, stream, axis);
     }
 }
 
 // Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
-template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
+template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E, bool Causal = false>
 static void dispatch_dX_h2_cwalk_ext(int c, int k, const E *w, const E *v, E *dX,
                                      Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
 {
     if (c == 3)
     {
-        dispatch_back_scalar_c3<S, true, false>(k, v, w, v, nullptr, dX, e, stream);
+        dispatch_back_scalar_c3<S, true, false, E, Causal>(k, v, w, v, nullptr, dX, e, stream);
         return;
     }
     if constexpr (C <= Chi)
@@ -1641,11 +1655,18 @@ static void dispatch_dX_h2_cwalk_ext(int c, int k, const E *w, const E *v, E *dX
         {
             // see the f32 dispatch_dX_f32_cwalk_ext twin: size off e.dwork (D-space), not Dout.
             const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
-            dispatch_dX_h2_c<C, Klo, Khi, S>(dbf, k, w, v, dX, e, stream, axis);
+            dispatch_dX_h2_c<C, Klo, Khi, S, 1, TX, E, Causal>(dbf, k, w, v, dX, e, stream, axis);
         }
         else
-            dispatch_dX_h2_cwalk_ext<Klo, Khi, S, C + DW1D_C_STEP, Chi>(c, k, w, v, dX, e, stream, axis);
+            dispatch_dX_h2_cwalk_ext<Klo, Khi, S, C + DW1D_C_STEP, Chi, E, Causal>(c, k, w, v, dX, e, stream, axis);
     }
+}
+
+template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
+static void dispatch_dX_h2_causal_cwalk_ext(int c, int k, const E *w, const E *v, E *dX,
+                                            Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
+{
+    dispatch_dX_h2_cwalk_ext<Klo, Khi, S, C, Chi, E, true>(c, k, w, v, dX, e, stream, axis);
 }
 
 // Any-shape entry; spatial[] convention as in dispatch_smem_f32_ext (dw_1d.cuh).
@@ -1726,27 +1747,27 @@ static void dispatch_fused_back_h2_ext(int c, const int *spatial, int rank, int 
 }
 
 // -- register-tiled split-K dW (adaptive KC baked into the K-walk) --
-template <int C, int Klo, int Khi, int S, int KC = 16, int DBF = 1, int DBFhi = TX, typename E>
+template <int C, int Klo, int Khi, int S, int KC = 16, int DBF = 1, int DBFhi = TX, typename E, bool Causal = false>
 static void dispatch_dW_h2_r_c(int dbf, int k, const E *x, const E *v, float *dW, Dw1dExtents e, cudaStream_t stream = 0,
                                Dw1dAxis axis = Dw1dAxis::W)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_dW_h2_r<C, DBF, S, KC, Klo, Khi>(k, x, v, dW, e, stream, axis);
+            dispatch_dW_h2_r<C, DBF, S, KC, Klo, Khi, E, Causal>(k, x, v, dW, e, stream, axis);
         else
-            dispatch_dW_h2_r_c<C, Klo, Khi, S, KC, DBF + 1, DBFhi>(dbf, k, x, v, dW, e, stream, axis);
+            dispatch_dW_h2_r_c<C, Klo, Khi, S, KC, DBF + 1, DBFhi, E, Causal>(dbf, k, x, v, dW, e, stream, axis);
     }
 }
 
 // Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
-template <int Klo, int Khi, int S, int KC, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
+template <int Klo, int Khi, int S, int KC, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E, bool Causal = false>
 static void dispatch_dW_h2_r_cwalk_ext(int c, int k, const E *x, const E *v, float *dW,
                                        Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
 {
     if (c == 3)
     {
-        dispatch_back_scalar_c3<S, false, true, E>(k, x, v, v, dW, nullptr, e, stream);
+        dispatch_back_scalar_c3<S, false, true, E, Causal>(k, x, v, v, dW, nullptr, e, stream);
         return;
     }
     if constexpr (C <= Chi)
@@ -1754,11 +1775,18 @@ static void dispatch_dW_h2_r_cwalk_ext(int c, int k, const E *x, const E *v, flo
         if (c == C)
         {
             const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
-            dispatch_dW_h2_r_c<C, Klo, Khi, S, KC>(dbf, k, x, v, dW, e, stream, axis);
+            dispatch_dW_h2_r_c<C, Klo, Khi, S, KC, 1, TX, E, Causal>(dbf, k, x, v, dW, e, stream, axis);
         }
         else
-            dispatch_dW_h2_r_cwalk_ext<Klo, Khi, S, KC, C + DW1D_C_STEP, Chi>(c, k, x, v, dW, e, stream, axis);
+            dispatch_dW_h2_r_cwalk_ext<Klo, Khi, S, KC, C + DW1D_C_STEP, Chi, E, Causal>(c, k, x, v, dW, e, stream, axis);
     }
+}
+
+template <int Klo, int Khi, int S, int KC, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
+static void dispatch_dW_h2_r_causal_cwalk_ext(int c, int k, const E *x, const E *v, float *dW,
+                                              Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
+{
+    dispatch_dW_h2_r_cwalk_ext<Klo, Khi, S, KC, C, Chi, E, true>(c, k, x, v, dW, e, stream, axis);
 }
 
 // Any-shape entry; spatial[] convention as in dispatch_smem_f32_ext (dw_1d.cuh).

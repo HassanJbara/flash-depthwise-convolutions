@@ -109,6 +109,165 @@ torch::stable::Tensor dw_1d_cuda(
     return out;
 }
 
+torch::stable::Tensor dw_1d_causal_cuda(
+    const torch::stable::Tensor &x,
+    const torch::stable::Tensor &w)
+{
+    STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
+    STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Float);
+    STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
+    STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
+    STD_TORCH_CHECK(x.dim() == 4 && x.size(1) == 1, "Expected x to have shape (N, 1, L, C)");
+    STD_TORCH_CHECK(w.dim() == 2, "Expected w to have shape (K, C)");
+
+    torch::stable::Tensor x_contig = torch::stable::contiguous(x);
+    torch::stable::Tensor w_contig = torch::stable::contiguous(w);
+    const int N = x_contig.size(0);
+    const int L = x_contig.size(2);
+    const int C = x_contig.size(3);
+    const int K = w_contig.size(0);
+    STD_TORCH_CHECK(N > 0 && L > 0, "N and L must be positive");
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0),
+                    "C must be 3 or a positive multiple of ", DW1D_C_STEP, " <= ", DW1D_C_MAX);
+    STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX,
+                    "K must be odd and in [", DW1D_K_MIN, ", ", DW1D_K_MAX, "]");
+    STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C)");
+
+    const int sp[2] = {1, L};
+    torch::stable::Tensor out = torch::stable::empty(
+        x_contig.sizes(), x_contig.scalar_type(), std::nullopt, x_contig.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+    dispatch_smem_f32_causal_mt_ext(C, sp, 2, K, x_contig.const_data_ptr<float>(),
+                                    w_contig.const_data_ptr<float>(), out.mutable_data_ptr<float>(),
+                                    N, stream, Dw1dAxis::W);
+    return out;
+}
+
+std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda(
+    const torch::stable::Tensor &grad,
+    const torch::stable::Tensor &x,
+    const torch::stable::Tensor &w)
+{
+    STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
+    STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Float);
+    STD_TORCH_CHECK(grad.scalar_type() == torch::headeronly::ScalarType::Float);
+    STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
+    STD_TORCH_CHECK(w.device() == x.device() && grad.device() == x.device());
+    STD_TORCH_CHECK(x.dim() == 4 && x.size(1) == 1, "Expected x to have shape (N, 1, L, C)");
+    STD_TORCH_CHECK(grad.dim() == 4 && grad.sizes() == x.sizes(), "Expected grad to match x");
+    STD_TORCH_CHECK(w.dim() == 2, "Expected w to have shape (K, C)");
+
+    torch::stable::Tensor x_contig = torch::stable::contiguous(x);
+    torch::stable::Tensor w_contig = torch::stable::contiguous(w);
+    torch::stable::Tensor grad_contig = torch::stable::contiguous(grad);
+    const int N = x_contig.size(0);
+    const int L = x_contig.size(2);
+    const int C = x_contig.size(3);
+    const int K = w_contig.size(0);
+    STD_TORCH_CHECK(N > 0 && L > 0, "N and L must be positive");
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0),
+                    "C must be 3 or a positive multiple of ", DW1D_C_STEP, " <= ", DW1D_C_MAX);
+    STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX,
+                    "K must be odd and in [", DW1D_K_MIN, ", ", DW1D_K_MAX, "]");
+    STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C)");
+
+    torch::stable::Tensor dX = torch::stable::empty_like(x_contig);
+    torch::stable::Tensor dW = torch::stable::empty_like(w_contig);
+    const int sp[2] = {1, L};
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+    cudaMemsetAsync(dW.mutable_data_ptr<float>(), 0, (size_t)K * C * sizeof(float), stream);
+    dispatch_dX_f32_causal_mt_ext(C, sp, 2, K, w_contig.const_data_ptr<float>(),
+                                  grad_contig.const_data_ptr<float>(), dX.mutable_data_ptr<float>(),
+                                  N, stream, Dw1dAxis::W);
+    dispatch_dW_f32_r_causal_mt_ext(C, sp, 2, K, x_contig.const_data_ptr<float>(),
+                                    grad_contig.const_data_ptr<float>(), dW.mutable_data_ptr<float>(),
+                                    N, stream, Dw1dAxis::W);
+    return std::make_tuple(dX, dW);
+}
+
+template <typename E>
+torch::stable::Tensor dw_1d_causal_cuda_h2(
+    const torch::stable::Tensor &x,
+    const torch::stable::Tensor &w)
+{
+    STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
+    STD_TORCH_CHECK(w.device() == x.device());
+    STD_TORCH_CHECK(x.dim() == 4 && x.size(1) == 1, "Expected x to have shape (N, 1, L, C)");
+    STD_TORCH_CHECK(w.dim() == 2, "Expected w to have shape (K, C)");
+
+    torch::stable::Tensor x_contig = torch::stable::contiguous(x);
+    torch::stable::Tensor w_contig = torch::stable::contiguous(w);
+    const int N = x_contig.size(0);
+    const int L = x_contig.size(2);
+    const int C = x_contig.size(3);
+    const int K = w_contig.size(0);
+    STD_TORCH_CHECK(N > 0 && L > 0, "N and L must be positive");
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0),
+                    "C must be 3 or a positive multiple of ", DW1D_C_STEP, " <= ", DW1D_C_MAX);
+    STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX,
+                    "K must be odd and in [", DW1D_K_MIN, ", ", DW1D_K_MAX, "]");
+    STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C)");
+
+    const int sp[2] = {1, L};
+    torch::stable::Tensor out = torch::stable::empty(
+        x_contig.sizes(), x_contig.scalar_type(), std::nullopt, x_contig.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+    dispatch_smem_pipe_h2_causal_mt_ext(C, sp, 2, K, dw1d_cptr<E>(x_contig),
+                                        dw1d_cptr<E>(w_contig), dw1d_mptr<E>(out),
+                                        N, stream, Dw1dAxis::W);
+    return out;
+}
+
+template <typename E>
+std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda_h2(
+    const torch::stable::Tensor &grad,
+    const torch::stable::Tensor &x,
+    const torch::stable::Tensor &w)
+{
+    STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(grad.scalar_type() == Dw1dTorchType<E>::kType);
+    STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
+    STD_TORCH_CHECK(w.device() == x.device() && grad.device() == x.device());
+    STD_TORCH_CHECK(x.dim() == 4 && x.size(1) == 1, "Expected x to have shape (N, 1, L, C)");
+    STD_TORCH_CHECK(grad.dim() == 4 && grad.sizes() == x.sizes(), "Expected grad to match x");
+    STD_TORCH_CHECK(w.dim() == 2, "Expected w to have shape (K, C)");
+
+    torch::stable::Tensor x_contig = torch::stable::contiguous(x);
+    torch::stable::Tensor w_contig = torch::stable::contiguous(w);
+    torch::stable::Tensor grad_contig = torch::stable::contiguous(grad);
+    const int N = x_contig.size(0);
+    const int L = x_contig.size(2);
+    const int C = x_contig.size(3);
+    const int K = w_contig.size(0);
+    STD_TORCH_CHECK(N > 0 && L > 0, "N and L must be positive");
+    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0),
+                    "C must be 3 or a positive multiple of ", DW1D_C_STEP, " <= ", DW1D_C_MAX);
+    STD_TORCH_CHECK(K % 2 == 1 && K >= DW1D_K_MIN && K <= DW1D_K_MAX,
+                    "K must be odd and in [", DW1D_K_MIN, ", ", DW1D_K_MAX, "]");
+    STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C)");
+
+    torch::stable::Tensor dX = torch::stable::empty_like(x_contig);
+    torch::stable::Tensor dW = torch::stable::empty_like(w_contig);
+    const int sp[2] = {1, L};
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+    float *dWf = nullptr;
+    cudaMallocAsync(&dWf, (size_t)K * C * sizeof(float), stream);
+    cudaMemsetAsync(dWf, 0, (size_t)K * C * sizeof(float), stream);
+    dispatch_dX_h2_causal_mt_ext(C, sp, 2, K, dw1d_cptr<E>(w_contig),
+                                 dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX),
+                                 N, stream, Dw1dAxis::W);
+    dispatch_dW_h2_r_causal_mt_ext(C, sp, 2, K, dw1d_cptr<E>(x_contig),
+                                   dw1d_cptr<E>(grad_contig), dWf,
+                                   N, stream, Dw1dAxis::W);
+    const long long count = (long long)K * C;
+    dw1d_cast_f32_to<<<(count + 255) / 256, 256, 0, stream>>>(dWf, dw1d_mptr<E>(dW), count);
+    cudaFreeAsync(dWf, stream);
+    return std::make_tuple(dX, dW);
+}
+
 torch::stable::Tensor dw_1d_fused_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w_w,
@@ -891,6 +1050,12 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
 STABLE_TORCH_LIBRARY(flash_depthwise, m)
 {
     m.def("dw_1d(Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> Tensor");
+    m.def("dw_1d_causal(Tensor x, Tensor w) -> Tensor");
+    m.def("dw_1d_causal_back(Tensor grad, Tensor x, Tensor w) -> (Tensor, Tensor)");
+    m.def("dw_1d_causal_half(Tensor x, Tensor w) -> Tensor");
+    m.def("dw_1d_causal_back_half(Tensor grad, Tensor x, Tensor w) -> (Tensor, Tensor)");
+    m.def("dw_1d_causal_bf16(Tensor x, Tensor w) -> Tensor");
+    m.def("dw_1d_causal_back_bf16(Tensor grad, Tensor x, Tensor w) -> (Tensor, Tensor)");
     m.def("dw_1d_half_pipe(Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> Tensor");
     m.def("dw_1d_fused(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> Tensor");
     m.def("dw_1d_fused_half(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> Tensor");
@@ -913,6 +1078,12 @@ STABLE_TORCH_LIBRARY(flash_depthwise, m)
 STABLE_TORCH_LIBRARY_IMPL(flash_depthwise, CUDA, m)
 {
     m.impl("dw_1d", TORCH_BOX(&dw_1d_cuda));
+    m.impl("dw_1d_causal", TORCH_BOX(&dw_1d_causal_cuda));
+    m.impl("dw_1d_causal_back", TORCH_BOX(&dw_1d_causal_back_cuda));
+    m.impl("dw_1d_causal_half", TORCH_BOX(&dw_1d_causal_cuda_h2<half>));
+    m.impl("dw_1d_causal_back_half", TORCH_BOX(&dw_1d_causal_back_cuda_h2<half>));
+    m.impl("dw_1d_causal_bf16", TORCH_BOX(&dw_1d_causal_cuda_h2<__nv_bfloat16>));
+    m.impl("dw_1d_causal_back_bf16", TORCH_BOX(&dw_1d_causal_back_cuda_h2<__nv_bfloat16>));
     m.impl("dw_1d_half_pipe", TORCH_BOX(&dw_1d_cuda_h2<half>));
     m.impl("dw_1d_fused", TORCH_BOX(&dw_1d_fused_cuda));
     m.impl("dw_1d_fused_half", TORCH_BOX(&dw_1d_fused_h2_cuda<half>));

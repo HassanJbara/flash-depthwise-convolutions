@@ -3,6 +3,7 @@ import torch
 from .ops import (
     dw_1d,
     dw_1d_bf16,
+    dw_1d_causal,
     dw_1d_fused,
     dw_1d_fused_bf16,
     dw_1d_fused_half,
@@ -15,6 +16,7 @@ from .ops import (
 __all__ = [
     "dw_1d",
     "dw_1d_bf16",
+    "dw_1d_causal",
     "dw_1d_fused",
     "dw_1d_fused_bf16",
     "dw_1d_fused_half",
@@ -63,6 +65,43 @@ def _dw1d_transposed_out_shape(x, axis, use_3d, stride, output_padding):
 
 
 if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
+
+    def _causal_fake(x, w, dtype):
+        torch._check(x.dim() == 4 and x.shape[1] == 1)
+        torch._check(x.dtype == dtype and w.dtype == dtype)
+        torch._check(x.device == w.device)
+        torch._check(w.dim() == 2 and w.shape[1] == x.shape[3])
+        return x.new_empty(x.shape)
+
+    def _causal_back_fake(grad, x, w, dtype):
+        torch._check(grad.shape == x.shape)
+        torch._check(grad.dtype == x.dtype == w.dtype == dtype)
+        torch._check(grad.device == x.device == w.device)
+        return torch.empty_like(x), torch.empty_like(w)
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_causal")
+    def _(x, w):
+        return _causal_fake(x, w, torch.float32)
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_causal_back")
+    def _(grad, x, w):
+        return _causal_back_fake(grad, x, w, torch.float32)
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_causal_half")
+    def _(x, w):
+        return _causal_fake(x, w, torch.float16)
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_causal_back_half")
+    def _(grad, x, w):
+        return _causal_back_fake(grad, x, w, torch.float16)
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_causal_bf16")
+    def _(x, w):
+        return _causal_fake(x, w, torch.bfloat16)
+
+    @torch.library.register_fake("flash_depthwise::dw_1d_causal_back_bf16")
+    def _(grad, x, w):
+        return _causal_back_fake(grad, x, w, torch.bfloat16)
 
     @torch.library.register_fake("flash_depthwise::dw_1d")
     def _(x, w, axis, use_3d, stride=1):
@@ -151,6 +190,21 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         )
         # dw_1d has four inputs (x, w, axis, use_3d, stride) -> return five grads; only x/w are differentiable.
         return grad_x, grad_w, None, None, None
+
+    def _backward_causal(ctx, grad):
+        x, w = ctx.saved_tensors
+        return torch.ops.flash_depthwise.dw_1d_causal_back(grad, x, w)
+
+    def _backward_causal_half(ctx, grad):
+        x, w = ctx.saved_tensors
+        return torch.ops.flash_depthwise.dw_1d_causal_back_half(grad, x, w)
+
+    def _backward_causal_bf16(ctx, grad):
+        x, w = ctx.saved_tensors
+        return torch.ops.flash_depthwise.dw_1d_causal_back_bf16(grad, x, w)
+
+    def _setup_context_causal(ctx, inputs, output):
+        ctx.save_for_backward(*inputs)
 
     def _backward_half(ctx, grad):
         x, w = ctx.saved_tensors
@@ -340,6 +394,15 @@ if not getattr(torch.ops.flash_depthwise, _SENTINEL, False):
 
     torch.library.register_autograd(
         "flash_depthwise::dw_1d", _backward_f32, setup_context=_setup_context
+    )
+    torch.library.register_autograd(
+        "flash_depthwise::dw_1d_causal", _backward_causal, setup_context=_setup_context_causal
+    )
+    torch.library.register_autograd(
+        "flash_depthwise::dw_1d_causal_half", _backward_causal_half, setup_context=_setup_context_causal
+    )
+    torch.library.register_autograd(
+        "flash_depthwise::dw_1d_causal_bf16", _backward_causal_bf16, setup_context=_setup_context_causal
     )
     torch.library.register_autograd(
         "flash_depthwise::dw_1d_half_pipe", _backward_half, setup_context=_setup_context

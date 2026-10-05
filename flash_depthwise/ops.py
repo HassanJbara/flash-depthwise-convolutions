@@ -18,6 +18,21 @@ def dw_1d(
     return torch.ops.flash_depthwise.dw_1d(x, w, axis, use_3d, stride)
 
 
+def dw_1d_causal(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Causal depthwise convolution on contiguous (N, L, C) input."""
+    if x.ndim != 3:
+        raise ValueError("Expected x to have shape (N, L, C)")
+    if x.dtype == torch.float32:
+        op = torch.ops.flash_depthwise.dw_1d_causal
+    elif x.dtype == torch.float16:
+        op = torch.ops.flash_depthwise.dw_1d_causal_half
+    elif x.dtype == torch.bfloat16:
+        op = torch.ops.flash_depthwise.dw_1d_causal_bf16
+    else:
+        raise TypeError(f"Unsupported causal input dtype {x.dtype}")
+    return op(x.unsqueeze(1), w).squeeze(1)
+
+
 def dw_1d_fused(
     x: torch.Tensor,
     w_w: torch.Tensor,
