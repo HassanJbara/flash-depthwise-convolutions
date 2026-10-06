@@ -75,7 +75,7 @@ FAMILIES = [
         key="fwd_f32",
         file_prefix="slice_f32",
         func_prefix="dw1d_f32_slice",
-        header="../kernels/dw_1d.cuh",
+        header="../kernels/fwd/dw_1d_f32.cuh",
         cwalk="dispatch_smem_f32_cwalk",
         cwalk_extra=[],
         params=[("const float *", "x"), ("const float *", "w"), ("float *", "o")],
@@ -85,9 +85,9 @@ FAMILIES = [
         key="fwd_causal_f32",
         file_prefix="slice_causal_f32",
         func_prefix="dw1d_causal_f32_slice",
-        header="../kernels/dw_1d.cuh",
-        cwalk="dispatch_smem_f32_causal_cwalk",
-        cwalk_extra=[],
+        header="../kernels/fwd/dw_1d_f32.cuh",
+        cwalk="dispatch_smem_f32_cwalk",
+        cwalk_extra=["DW1D_C_STEP", "DW1D_C_MAX", "true"],
         params=[("const float *", "x"), ("const float *", "w"), ("float *", "o")],
         mt_name="dispatch_smem_f32_causal_mt",
         s_values=(1,),
@@ -96,7 +96,7 @@ FAMILIES = [
         key="fwd_h2",
         file_prefix="slice_h2",
         func_prefix="dw1d_pipe_h2_slice",
-        header="../kernels/dw_1d.cuh",
+        header="../kernels/fwd/dw_1d_half.cuh",
         cwalk="dispatch_smem_pipe_h2_cwalk",
         cwalk_extra=["GVAL"],
         params=[("const half *", "x"), ("const half *", "w"), ("half *", "o")],
@@ -106,9 +106,9 @@ FAMILIES = [
         key="fwd_causal_h2",
         file_prefix="slice_causal_h2",
         func_prefix="dw1d_causal_h2_slice",
-        header="../kernels/dw_1d.cuh",
-        cwalk="dispatch_smem_pipe_h2_causal_cwalk",
-        cwalk_extra=["GVAL"],
+        header="../kernels/fwd/dw_1d_half.cuh",
+        cwalk="dispatch_smem_pipe_h2_cwalk",
+        cwalk_extra=["GVAL", "DW1D_C_STEP", "DW1D_C_MAX", "true"],
         params=[("const half *", "x"), ("const half *", "w"), ("half *", "o")],
         mt_name="dispatch_smem_pipe_h2_causal_mt",
         s_values=(1,),
@@ -164,9 +164,9 @@ FAMILIES = [
         key="back_dW_causal_f32",
         file_prefix="slice_back_dW_causal_f32",
         func_prefix="dw1d_dW_causal_f32_slice",
-        header="../kernels/dw_1d_back.cuh",
-        cwalk="dispatch_dW_f32_r_causal_cwalk",
-        cwalk_extra=["16"],
+        header="../kernels/bwd/dw_1d_f32_back.cuh",
+        cwalk="dispatch_dW_f32_r_cwalk",
+        cwalk_extra=["16", "DW1D_C_STEP", "DW1D_C_MAX", "true"],
         params=[("const float *", "x"), ("const float *", "v"), ("float *", "dW")],
         mt_name="dispatch_dW_f32_r_causal_mt",
         s_values=(1,),
@@ -312,7 +312,7 @@ def gen_slice_files(config: BuildConfig) -> list[pathlib.Path]:
                     + f"void {fn}(int c, Dw1dExtents e, int k, {param_decl_list(fam)}, "
                     + "cudaStream_t stream, Dw1dAxis axis)\n"
                     + "{\n"
-                    + f"    {fam.cwalk}_ext<{targs}>(c, k, {param_name_list(fam)}, e, stream, axis);\n"
+                    + f"    {fam.cwalk}<{targs}>(c, k, {param_name_list(fam)}, e, stream, axis);\n"
                     + "}\n"
                 )
                 path = SLICES_DIR / slice_file_name(fam, s, bucket)
@@ -329,8 +329,8 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
     lines = [BANNER, "#include <stdexcept>\n\n"]
     lines.append(
         "// Each dw1d_*_slice_s{S}_{bucket} below is one (stride, K-range) translation unit\n"
-        "// (see gen_slices.py); the _mt_ext routers below pick the right one at runtime.\n"
-        "// _mt_ext takes the spatial extents (memory order, 2D {H,W} / 3D {Z,H,W}) so a pass can\n"
+        "// (see gen_slices.py); the _mt routers below pick the right one at runtime.\n"
+        "// _mt takes the spatial extents (memory order, 2D {H,W} / 3D {Z,H,W}) so a pass can\n"
         "// run on a NON-SQUARE tensor; _mt is the square-shaped wrapper kept for existing callers.\n"
     )
     for fam in families:
@@ -347,13 +347,12 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
         lines.append("\n")
 
     for fam in families:
-        ext_name = f"{fam.mt_name}_ext"
         arg_decls = (
             f"int c, const int *spatial, int rank, int k, {param_decl_list(fam)}, int N"
         )
         lines.append(
-            f"static inline void {ext_name}({arg_decls}, cudaStream_t stream = 0,\n"
-            f"                                {' ' * (len(ext_name) - 8)}Dw1dAxis axis = Dw1dAxis::W, int s = 1)\n"
+            f"static inline void {fam.mt_name}({arg_decls}, cudaStream_t stream = 0,\n"
+            f"                                {' ' * (len(fam.mt_name) - 8)}Dw1dAxis axis = Dw1dAxis::W, int s = 1)\n"
             "{\n"
         )
         lines.append(
@@ -377,16 +376,6 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
             '    else\n        throw std::invalid_argument("stride not included in this build");\n'
         )
         lines.append("}\n\n")
-
-        sq_decls = f"int c, int d, int k, {param_decl_list(fam)}, int N"
-        lines.append(
-            f"static inline void {fam.mt_name}({sq_decls}, cudaStream_t stream = 0,\n"
-            f"                                {' ' * (len(fam.mt_name) - 8)}Dw1dAxis axis = Dw1dAxis::W, bool use_3d = false, int s = 1)\n"
-            "{\n"
-            "    const int sp[3] = {d, d, d};\n"
-            f"    {ext_name}(c, sp, use_3d ? 3 : 2, k, {param_name_list(fam)}, N, stream, axis, s);\n"
-            "}\n\n"
-        )
 
     text = "".join(lines)
     path = KERNELS_DIR / out_name

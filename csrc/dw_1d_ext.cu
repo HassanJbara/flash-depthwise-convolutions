@@ -8,9 +8,9 @@
 #include <tuple>
 #include <vector>
 
-#include "../kernels/dw_1d.cuh"
+#include "../kernels/common.cuh"
 #include "../kernels/dw_1d_back.cuh"
-#include "../kernels/fused_dw_1d.cuh"
+#include "../kernels/dw_1d_fused.cuh"
 
 // 16-bit element type E (half / __nv_bfloat16) -> torch dtype + c10 storage type.
 template <typename E>
@@ -105,7 +105,7 @@ torch::stable::Tensor dw_1d_cuda(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_smem_f32_mt_ext(C, sp, rank, K, x_ptr, w_ptr, out_ptr, N, stream, dw_axis, (int)stride);
+    dispatch_smem_f32_mt(C, sp, rank, K, x_ptr, w_ptr, out_ptr, N, stream, dw_axis, (int)stride);
     return out;
 }
 
@@ -137,9 +137,9 @@ torch::stable::Tensor dw_1d_causal_cuda(
     torch::stable::Tensor out = torch::stable::empty(
         x_contig.sizes(), x_contig.scalar_type(), std::nullopt, x_contig.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
-    dispatch_smem_f32_causal_mt_ext(C, sp, 2, K, x_contig.const_data_ptr<float>(),
-                                    w_contig.const_data_ptr<float>(), out.mutable_data_ptr<float>(),
-                                    N, stream, Dw1dAxis::W);
+    dispatch_smem_f32_causal_mt(C, sp, 2, K, x_contig.const_data_ptr<float>(),
+                                w_contig.const_data_ptr<float>(), out.mutable_data_ptr<float>(),
+                                N, stream, Dw1dAxis::W);
     return out;
 }
 
@@ -176,12 +176,12 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda(
     const int sp[2] = {1, L};
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
     cudaMemsetAsync(dW.mutable_data_ptr<float>(), 0, (size_t)K * C * sizeof(float), stream);
-    dispatch_dX_f32_causal_mt_ext(C, sp, 2, K, w_contig.const_data_ptr<float>(),
-                                  grad_contig.const_data_ptr<float>(), dX.mutable_data_ptr<float>(),
-                                  N, stream, Dw1dAxis::W);
-    dispatch_dW_f32_r_causal_mt_ext(C, sp, 2, K, x_contig.const_data_ptr<float>(),
-                                    grad_contig.const_data_ptr<float>(), dW.mutable_data_ptr<float>(),
-                                    N, stream, Dw1dAxis::W);
+    dispatch_dX_f32_causal_mt(C, sp, 2, K, w_contig.const_data_ptr<float>(),
+                              grad_contig.const_data_ptr<float>(), dX.mutable_data_ptr<float>(),
+                              N, stream, Dw1dAxis::W);
+    dispatch_dW_f32_r_causal_mt(C, sp, 2, K, x_contig.const_data_ptr<float>(),
+                                grad_contig.const_data_ptr<float>(), dW.mutable_data_ptr<float>(),
+                                N, stream, Dw1dAxis::W);
     return std::make_tuple(dX, dW);
 }
 
@@ -214,9 +214,9 @@ torch::stable::Tensor dw_1d_causal_cuda_h2(
     torch::stable::Tensor out = torch::stable::empty(
         x_contig.sizes(), x_contig.scalar_type(), std::nullopt, x_contig.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
-    dispatch_smem_pipe_h2_causal_mt_ext(C, sp, 2, K, dw1d_cptr<E>(x_contig),
-                                        dw1d_cptr<E>(w_contig), dw1d_mptr<E>(out),
-                                        N, stream, Dw1dAxis::W);
+    dispatch_smem_pipe_h2_causal_mt(C, sp, 2, K, dw1d_cptr<E>(x_contig),
+                                    dw1d_cptr<E>(w_contig), dw1d_mptr<E>(out),
+                                    N, stream, Dw1dAxis::W);
     return out;
 }
 
@@ -256,12 +256,12 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda_
     float *dWf = nullptr;
     cudaMallocAsync(&dWf, (size_t)K * C * sizeof(float), stream);
     cudaMemsetAsync(dWf, 0, (size_t)K * C * sizeof(float), stream);
-    dispatch_dX_h2_causal_mt_ext(C, sp, 2, K, dw1d_cptr<E>(w_contig),
-                                 dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX),
-                                 N, stream, Dw1dAxis::W);
-    dispatch_dW_h2_r_causal_mt_ext(C, sp, 2, K, dw1d_cptr<E>(x_contig),
-                                   dw1d_cptr<E>(grad_contig), dWf,
-                                   N, stream, Dw1dAxis::W);
+    dispatch_dX_h2_causal_mt(C, sp, 2, K, dw1d_cptr<E>(w_contig),
+                             dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX),
+                             N, stream, Dw1dAxis::W);
+    dispatch_dW_h2_r_causal_mt(C, sp, 2, K, dw1d_cptr<E>(x_contig),
+                               dw1d_cptr<E>(grad_contig), dWf,
+                               N, stream, Dw1dAxis::W);
     const long long count = (long long)K * C;
     dw1d_cast_f32_to<<<(count + 255) / 256, 256, 0, stream>>>(dWf, dw1d_mptr<E>(dW), count);
     cudaFreeAsync(dWf, stream);
@@ -331,7 +331,7 @@ torch::stable::Tensor dw_1d_fused_cuda(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_fused_wh_shaped(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, SBsel);
+    dispatch_fused_wh(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, SBsel);
     return out;
 }
 
@@ -407,7 +407,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_fused_wh_back_shaped(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, SB);
+    dispatch_fused_wh_back(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, SB);
     return std::make_tuple(dX, dW_w, dW_h);
 }
 
@@ -473,7 +473,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_back_f32_shaped(C, sp, rank, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis, true, (int)stride);
+    dispatch_back_f32(C, sp, rank, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis, true, (int)stride);
     return std::make_tuple(dX, dW);
 }
 
@@ -553,7 +553,7 @@ torch::stable::Tensor dw_1d_transposed_cuda(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     // x occupies the gather's `v` (Dout-space) slot; `out` its dX (D-space) slot.
-    dispatch_dX_f32_mt_ext(C, sp_out, rank, K, w_ptr, x_ptr, out_ptr, N, stream, dw_axis, (int)stride);
+    dispatch_dX_f32_mt(C, sp_out, rank, K, w_ptr, x_ptr, out_ptr, N, stream, dw_axis, (int)stride);
     return out;
 }
 
@@ -623,10 +623,10 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_c
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_smem_f32_mt_ext(C, sp, rank, K, grad_ptr, w_ptr, dX_ptr, N, stream, dw_axis, (int)stride);
-    // The dW router accumulates with atomicAdd and does NOT zero (only dispatch_back_f32_shaped does).
+    dispatch_smem_f32_mt(C, sp, rank, K, grad_ptr, w_ptr, dX_ptr, N, stream, dw_axis, (int)stride);
+    // The dW router accumulates with atomicAdd and does NOT zero (only dispatch_back_f32 does).
     cudaMemsetAsync(dW_ptr, 0, (size_t)K * C * sizeof(float), stream);
-    dispatch_dW_f32_r_mt_ext(C, sp, rank, K, grad_ptr, x_ptr, dW_ptr, N, stream, dw_axis, (int)stride);
+    dispatch_dW_f32_r_mt(C, sp, rank, K, grad_ptr, x_ptr, dW_ptr, N, stream, dw_axis, (int)stride);
     return std::make_tuple(dX, dW);
 }
 
@@ -685,7 +685,7 @@ torch::stable::Tensor dw_1d_cuda_h2(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_smem_pipe_h2_mt_ext(C, sp, rank, K, x_ptr, w_ptr, out_ptr, N, stream, dw_axis, (int)stride);
+    dispatch_smem_pipe_h2_mt(C, sp, rank, K, x_ptr, w_ptr, out_ptr, N, stream, dw_axis, (int)stride);
     return out;
 }
 
@@ -753,7 +753,7 @@ torch::stable::Tensor dw_1d_fused_h2_cuda(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_fused_wh_h2_shaped(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, SBsel);
+    dispatch_fused_wh_h2(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, SBsel);
     return out;
 }
 
@@ -831,7 +831,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_fused_wh_back_h2_shaped(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, SB);
+    dispatch_fused_wh_back_h2(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, SB);
     return std::make_tuple(dX, dW_w, dW_h);
 }
 
@@ -965,7 +965,7 @@ torch::stable::Tensor dw_1d_transposed_h2_cuda(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_dX_h2_mt_ext(C, sp_out, rank, K, w_ptr, x_ptr, out_ptr, N, stream, dw_axis, (int)stride);
+    dispatch_dX_h2_mt(C, sp_out, rank, K, w_ptr, x_ptr, out_ptr, N, stream, dw_axis, (int)stride);
     return out;
 }
 
@@ -1032,14 +1032,14 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_smem_pipe_h2_mt_ext(C, sp, rank, K, grad_ptr, w_ptr, dX_ptr, N, stream, dw_axis, (int)stride);
+    dispatch_smem_pipe_h2_mt(C, sp, rank, K, grad_ptr, w_ptr, dX_ptr, N, stream, dw_axis, (int)stride);
 
     // The 16-bit dW reduction must accumulate in fp32 (thousands of split-K partials), so it runs
     // into a scratch buffer that is down-converted at the end.
     float *dWf = nullptr;
     cudaMallocAsync(&dWf, (size_t)K * C * sizeof(float), stream);
     cudaMemsetAsync(dWf, 0, (size_t)K * C * sizeof(float), stream);
-    dispatch_dW_h2_r_mt_ext(C, sp, rank, K, grad_ptr, x_ptr, dWf, N, stream, dw_axis, (int)stride);
+    dispatch_dW_h2_r_mt(C, sp, rank, K, grad_ptr, x_ptr, dWf, N, stream, dw_axis, (int)stride);
     const long long n = (long long)K * C;
     const int nthr = 256, nblk = (int)((n + nthr - 1) / nthr);
     dw1d_cast_f32_to<<<nblk, nthr, 0, stream>>>(dWf, dW_ptr, n);
