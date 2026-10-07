@@ -1,11 +1,12 @@
 import importlib.util
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 import torch
 from setuptools import setup
-from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+from torch.utils.cpp_extension import CUDA_HOME, BuildExtension, CUDAExtension
 
 ROOT = Path(__file__).resolve().parent
 torch_version = torch.__version__.replace(".", "").split("+")[0]
@@ -38,6 +39,35 @@ sources = ["csrc/dw_1d_ext.cu"] + sorted(
     str(p.relative_to(ROOT)) for p in (ROOT / "slices").glob("slice_*.cu")
 )
 
+
+class DW1DBuildExtension(BuildExtension):
+    def build_extensions(self):
+        if sys.platform.startswith("linux"):
+            if CUDA_HOME is None:
+                raise RuntimeError(
+                    "CUDA toolkit not found; set CUDA_HOME to its installation directory"
+                )
+            script = Path(self.build_temp).resolve() / "cuda_link.ld"
+            script.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [
+                    str(Path(CUDA_HOME) / "bin" / "nvcc"),
+                    "-shared",
+                    "--host-linker-script=gen-lcs",
+                    "-o",
+                    str(script),
+                ],
+                check=True,
+            )
+            for extension in self.extensions:
+                link_args = list(extension.extra_link_args or [])
+                script_arg = f"-Wl,-T,{script}"
+                if script_arg in link_args:
+                    link_args.remove(script_arg)
+                extension.extra_link_args = [*link_args, script_arg]
+        super().build_extensions()
+
+
 ext_modules = [
     CUDAExtension(
         name="flash_depthwise._C",
@@ -59,6 +89,6 @@ setup(
     version="0.1.0",
     packages=["flash_depthwise"],
     ext_modules=ext_modules,
-    cmdclass={"build_ext": BuildExtension.with_options(use_ninja=True)},
+    cmdclass={"build_ext": DW1DBuildExtension.with_options(use_ninja=True)},
     zip_safe=False,
 )
