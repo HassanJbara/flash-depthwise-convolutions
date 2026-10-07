@@ -139,3 +139,54 @@ constexpr int dw1d_rx_for_s(int S) { return S <= 2 ? RXV : 4; }
 // gen_slices.py generates one slice_*.cu per (K-bucket, stride) combination (see that
 // script for why stride needs its own split, not just K) plus this include's routers.
 #include "dw_1d_slices.gen.cuh"
+
+// Coarsening factor G for dw1d_fused_back_f32/h2: how many lines one block folds together (see
+// the kernel's header comment). Tuned empirically (dw_1d_back.md): G=4 wins at D<=32 (G=8/16
+// over-coarsen -- too few blocks left to fill the GPU, actually REGRESSING vs G=1 at small D);
+// D>32 shows no benefit from any G (blocks are already plentiful / per-block work already large
+// enough), so G=1 there is both safest and fastest -- identical to the original single-line
+// kernel behavior.
+// -DDW1D_BACK_G_OVERRIDE=N pins G to a fixed value for tuning sweeps (bypasses the D buckets).
+#ifdef DW1D_BACK_G_OVERRIDE
+constexpr int dw1d_back_g_for(int d)
+{
+    return DW1D_BACK_G_OVERRIDE;
+}
+#else
+constexpr int dw1d_back_g_for(int d)
+{
+    return d <= 32 ? 4 : 1;
+}
+#endif
+
+// ---- runtime (c,d,k) dispatch walks (mirror dw_1d.cuh) ----------------------
+// The dispatch_{fused_back_f32,dW_f32_r} above are the innermost K-walk (templated on
+// <C,D,...>, like dw_1d.cuh's dispatch_smem_f32_cd). Wrap them in a D-walk then a C-walk
+// so the caller passes only the runtime shape (c,d,k), exactly like dispatch_smem_f32.
+// K is selected at runtime by the recursive compile-time walk over odd K in [Klo,Khi].
+
+// gen_slices.py generates one slice_*.cu per (K-bucket, stride) combination for each of the
+// 3 f32 backward kernel families (fused/dW_r/dX), plus the extern decls and _mt routers
+// below (needed by dispatch_back_f32 right below), all in one generated header.
+#include "dw_1d_back_slices_f32.gen.cuh"
+
+// ---- combined backward: pick the envelope winner by K (see dw_1d_back.md) ----------
+// Analysis envelope: the FUSED path (dX + dW in one pass, v loaded once, ~3x traffic) wins
+// K<=35; the SEPARATE path (dedicated dX gather kernel + register-tiled split-K dW, ~4x
+// traffic) wins K>=39. Crossover ~37. dX no longer needs a reversed-weight preprocessing
+// pass -- it gathers directly from v and w (see dw1d_dX_f32).
+#ifndef DW1D_BACK_FUSED_KHI
+#define DW1D_BACK_FUSED_KHI 37 // fused for K<=37, separate above (dw_1d_back.md envelope: fused<=35, sep>=39)
+#endif
+
+// ---- combined h2 backward: envelope by K, fp32-scratch dW then down-convert -------
+#ifndef DW1D_BACK_H2_FUSED_KHI
+#define DW1D_BACK_H2_FUSED_KHI 31 // fused for K<=31, separate above (profiled on L4: crossover at K~33,
+                                  // where the register-tiled dW + separate dX starts to win over fused)
+#endif
+
+// gen_slices.py generates one slice_*.cu per (K-bucket, stride) combination for each of the
+// 6 backward kernel families (fused/dW_r/dX x f32/h2), plus the extern decls and _mt routers
+// below, all in one generated header (see kernels/dw_1d.cuh's forward-side comment for why
+// stride needs its own split, not just K).
+#include "dw_1d_back_slices_h2.gen.cuh"

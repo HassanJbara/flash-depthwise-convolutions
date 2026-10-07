@@ -9,7 +9,8 @@
 #include <vector>
 
 #include "../kernels/common.cuh"
-#include "../kernels/dw_1d_back.cuh"
+#include "../kernels/bwd/dw_1d_f32_back.cuh"
+#include "../kernels/bwd/dw_1d_half_back.cuh"
 #include "../kernels/dw_1d_fused.cuh"
 
 // 16-bit element type E (half / __nv_bfloat16) -> torch dtype + c10 storage type.
@@ -897,7 +898,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_h2(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_back_h2_mt_shaped(C, sp, rank, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis, (int)stride);
+    dispatch_back_h2_mt(C, sp, rank, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis, (int)stride);
     return std::make_tuple(dX, dW);
 }
 
