@@ -14,7 +14,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from flash_depthwise.modules import DepthwiseConv1d
+from flash_depthwise.modules import DepthwiseConv1d, SeparableDepthwiseConv3d
 from flash_depthwise.ops import (
     dw_1d,
     dw_1d_bf16,
@@ -167,7 +167,14 @@ def test_causal_backward(length, channels, k):
 @pytest.mark.parametrize("channels", [3, 32, 64])
 @pytest.mark.parametrize("length", [1, 7, 129])
 def test_causal_16bit(length, channels, k, dtype):
-    x = torch.randn(1 if length == 1 else 2, length, channels, device=DEV, dtype=dtype, requires_grad=True)
+    x = torch.randn(
+        1 if length == 1 else 2,
+        length,
+        channels,
+        device=DEV,
+        dtype=dtype,
+        requires_grad=True,
+    )
     w = torch.randn(k, channels, device=DEV, dtype=dtype, requires_grad=True)
     x_ref = x.detach().float().requires_grad_()
     w_ref = w.detach().float().requires_grad_()
@@ -177,7 +184,9 @@ def test_causal_16bit(length, channels, k, dtype):
     expected = ref_dw1d_causal(x_ref, w_ref)
     assert got.shape == x.shape and got.dtype == dtype
     tolerance = 1e-2 if dtype == torch.float16 else 5e-2
-    assert (got.float() - expected).abs().max() / expected.abs().max().clamp_min(1) < tolerance
+    assert (got.float() - expected).abs().max() / expected.abs().max().clamp_min(
+        1
+    ) < tolerance
 
     got.backward(grad)
     expected.backward(grad.float())
@@ -185,8 +194,12 @@ def test_causal_16bit(length, channels, k, dtype):
     w_grad, ref_w_grad = w.grad, w_ref.grad
     assert x_grad is not None and ref_x_grad is not None
     assert w_grad is not None and ref_w_grad is not None
-    assert (x_grad.float() - ref_x_grad).abs().max() / ref_x_grad.abs().max().clamp_min(1) < tolerance
-    assert (w_grad.float() - ref_w_grad).abs().max() / ref_w_grad.abs().max().clamp_min(1) < tolerance
+    assert (x_grad.float() - ref_x_grad).abs().max() / ref_x_grad.abs().max().clamp_min(
+        1
+    ) < tolerance
+    assert (w_grad.float() - ref_w_grad).abs().max() / ref_w_grad.abs().max().clamp_min(
+        1
+    ) < tolerance
 
 
 def test_causal_no_future_leak():
@@ -369,6 +382,37 @@ def test_fused_shape(sw, sh):
     w_h = torch.randn(k, c, device=DEV)
     out = dw_1d_fused(x, w_w, w_h, False, sw, sh)
     assert out.shape == (n, (h - 1) // sh + 1, (w - 1) // sw + 1, c)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float32, torch.float16, torch.bfloat16],
+    ids=["fp32", "fp16", "bf16"],
+)
+def test_separable_3d_fused_matches_unfused(dtype):
+    fused = SeparableDepthwiseConv3d(32, 5, fused=True, stride=2).to(
+        device=DEV, dtype=dtype
+    )
+    unfused = SeparableDepthwiseConv3d(32, 5, fused=False, stride=2).to(
+        device=DEV, dtype=dtype
+    )
+    unfused.load_state_dict(fused.state_dict())
+    x = torch.randn(2, 32, 9, 13, 11, device=DEV, dtype=dtype)
+    xa = x.clone().requires_grad_()
+    xb = x.clone().requires_grad_()
+
+    got = fused(xa)
+    expected = unfused(xb)
+    assert got.shape == expected.shape == (2, 32, 5, 7, 6)
+    tolerance = 1e-3 if dtype == torch.float32 else BF16_TOL
+    assert _rel(got, expected) < tolerance
+
+    grad = torch.randn_like(got)
+    got.backward(grad)
+    expected.backward(grad)
+    assert _rel(xa.grad, xb.grad) < tolerance
+    for name, param in fused.named_parameters():
+        assert _rel(param.grad, unfused.get_parameter(name).grad) < tolerance, name
 
 
 @pytest.mark.parametrize(

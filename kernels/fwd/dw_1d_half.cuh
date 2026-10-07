@@ -254,7 +254,7 @@ static void dispatch_smem_pipe_h2_c(int dbf, int k, const E *x, const E *w, E *o
 // Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
 template <int Klo, int Khi, int S, int G, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, bool Causal = false, typename E>
 static void dispatch_smem_pipe_h2_cwalk(int c, int k, const E *x, const E *w, E *o,
-                                        Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
+                                        Dw1dExtents e, cudaStream_t stream)
 {
     if (c == 3)
     {
@@ -270,7 +270,7 @@ static void dispatch_smem_pipe_h2_cwalk(int c, int k, const E *x, const E *w, E 
         }
         else
         {
-            dispatch_smem_pipe_h2_cwalk<Klo, Khi, S, G, C + DW1D_C_STEP, Chi, Causal, E>(c, k, x, w, o, e, stream, axis);
+            dispatch_smem_pipe_h2_cwalk<Klo, Khi, S, G, C + DW1D_C_STEP, Chi, Causal, E>(c, k, x, w, o, e, stream);
         }
     }
 }

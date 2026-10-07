@@ -621,8 +621,7 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
 // ---- launch dispatch (templated on <C,D,RX>, runtime K walk; mirrors dw_1d.cuh) --------
 template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX>
 static void dispatch_fused_back_f32(int k, const float *x, const float *w, const float *v,
-                                    float *dW, float *dX, Dw1dExtents e, cudaStream_t stream = 0,
-                                    Dw1dAxis axis = Dw1dAxis::W)
+                                    float *dW, float *dX, Dw1dExtents e, cudaStream_t stream = 0)
 {
     if constexpr (K <= Khi)
     {
@@ -674,7 +673,7 @@ static void dispatch_fused_back_f32(int k, const float *x, const float *w, const
             }
         }
         else
-            dispatch_fused_back_f32<C, DBF, S, K + 2, Khi>(k, x, w, v, dW, dX, e, stream, axis);
+            dispatch_fused_back_f32<C, DBF, S, K + 2, Khi>(k, x, w, v, dW, dX, e, stream);
     }
 }
 
@@ -684,28 +683,26 @@ static void dispatch_fused_back_f32(int k, const float *x, const float *w, const
 // like the forward dispatch_smem_f32_c. grid.y is ceil-divided so any D is covered.
 template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX>
 static void dispatch_fused_back_f32_c(int dbf, int k, const float *x, const float *w, const float *v,
-                                      float *dW, float *dX, Dw1dExtents e, cudaStream_t stream = 0,
-                                      Dw1dAxis axis = Dw1dAxis::W)
+                                      float *dW, float *dX, Dw1dExtents e, cudaStream_t stream = 0)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_fused_back_f32<C, DBF, S, Klo, Khi>(k, x, w, v, dW, dX, e, stream, axis);
+            dispatch_fused_back_f32<C, DBF, S, Klo, Khi>(k, x, w, v, dW, dX, e, stream);
         else
-            dispatch_fused_back_f32_c<C, Klo, Khi, S, DBF + 1, DBFhi>(dbf, k, x, w, v, dW, dX, e, stream, axis);
+            dispatch_fused_back_f32_c<C, Klo, Khi, S, DBF + 1, DBFhi>(dbf, k, x, w, v, dW, dX, e, stream);
     }
 }
 
 // Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
 template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
 static void dispatch_fused_back_f32_cwalk(int c, int k, const float *x, const float *w, const float *v,
-                                          float *dW, float *dX, Dw1dExtents e, cudaStream_t stream,
-                                          Dw1dAxis axis)
+                                          float *dW, float *dX, Dw1dExtents e, cudaStream_t stream)
 {
     if (c == 3)
     {
         const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
-        dispatch_fused_back_f32_c<3, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream, axis);
+        dispatch_fused_back_f32_c<3, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream);
         return;
     }
     if constexpr (C <= Chi)
@@ -715,10 +712,10 @@ static void dispatch_fused_back_f32_cwalk(int c, int k, const float *x, const fl
             // dw1d_fused_back_f32 tiles blockIdx.y over the D (ipos) space, not Dout -- size DBF
             // off e.dwork (was e.dout, which under stride inflated grid.y by ~S x).
             const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
-            dispatch_fused_back_f32_c<C, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream, axis);
+            dispatch_fused_back_f32_c<C, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream);
         }
         else
-            dispatch_fused_back_f32_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi>(c, k, x, w, v, dW, dX, e, stream, axis);
+            dispatch_fused_back_f32_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi>(c, k, x, w, v, dW, dX, e, stream);
     }
 }
 
@@ -889,8 +886,7 @@ static inline void dispatch_fused_wh_h2(int c, const int *spatial, int rank, int
 
 template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E>
 static void dispatch_fused_back_h2(int k, const E *x, const E *w, const E *v,
-                                   float *dW, E *dX, Dw1dExtents e, cudaStream_t stream = 0,
-                                   Dw1dAxis axis = Dw1dAxis::W)
+                                   float *dW, E *dX, Dw1dExtents e, cudaStream_t stream = 0)
 {
     if constexpr (K <= Khi)
     {
@@ -939,30 +935,28 @@ static void dispatch_fused_back_h2(int k, const E *x, const E *w, const E *v,
             }
         }
         else
-            dispatch_fused_back_h2<C, DBF, S, K + 2, Khi>(k, x, w, v, dW, dX, e, stream, axis);
+            dispatch_fused_back_h2<C, DBF, S, K + 2, Khi>(k, x, w, v, dW, dX, e, stream);
     }
 }
 
 // -- fused (dX + dW in one pass) -- (walk DBF, D runtime; mirrors the f32 backward side)
 template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, typename E>
 static void dispatch_fused_back_h2_c(int dbf, int k, const E *x, const E *w, const E *v,
-                                     float *dW, E *dX, Dw1dExtents e, cudaStream_t stream = 0,
-                                     Dw1dAxis axis = Dw1dAxis::W)
+                                     float *dW, E *dX, Dw1dExtents e, cudaStream_t stream = 0)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_fused_back_h2<C, DBF, S, Klo, Khi>(k, x, w, v, dW, dX, e, stream, axis);
+            dispatch_fused_back_h2<C, DBF, S, Klo, Khi>(k, x, w, v, dW, dX, e, stream);
         else
-            dispatch_fused_back_h2_c<C, Klo, Khi, S, DBF + 1, DBFhi>(dbf, k, x, w, v, dW, dX, e, stream, axis);
+            dispatch_fused_back_h2_c<C, Klo, Khi, S, DBF + 1, DBFhi>(dbf, k, x, w, v, dW, dX, e, stream);
     }
 }
 
 // Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
 template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
 static void dispatch_fused_back_h2_cwalk(int c, int k, const E *x, const E *w, const E *v,
-                                         float *dW, E *dX, Dw1dExtents e, cudaStream_t stream,
-                                         Dw1dAxis axis)
+                                         float *dW, E *dX, Dw1dExtents e, cudaStream_t stream)
 {
     if (c == 3)
     {
@@ -974,9 +968,9 @@ static void dispatch_fused_back_h2_cwalk(int c, int k, const E *x, const E *w, c
         if (c == C)
         {
             const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
-            dispatch_fused_back_h2_c<C, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream, axis);
+            dispatch_fused_back_h2_c<C, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream);
         }
         else
-            dispatch_fused_back_h2_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi>(c, k, x, w, v, dW, dX, e, stream, axis);
+            dispatch_fused_back_h2_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi>(c, k, x, w, v, dW, dX, e, stream);
     }
 }

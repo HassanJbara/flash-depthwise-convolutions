@@ -159,7 +159,7 @@ static void dispatch_smem_f32_c(int dbf, int k, const float *x, const float *w, 
 // Select C=3 or walk C in 32-steps for a fixed (template) S.
 template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, bool Causal = false>
 static void dispatch_smem_f32_cwalk(int c, int k, const float *x, const float *w, float *o,
-                                    Dw1dExtents e, cudaStream_t stream, Dw1dAxis axis)
+                                    Dw1dExtents e, cudaStream_t stream)
 {
     if (c == 3)
     {
@@ -175,6 +175,6 @@ static void dispatch_smem_f32_cwalk(int c, int k, const float *x, const float *w
             dispatch_smem_f32_c<C, Klo, Khi, S, 1, TX, Causal>(dbf, k, x, w, o, e, stream);
         }
         else
-            dispatch_smem_f32_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi, Causal>(c, k, x, w, o, e, stream, axis);
+            dispatch_smem_f32_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi, Causal>(c, k, x, w, o, e, stream);
     }
 }

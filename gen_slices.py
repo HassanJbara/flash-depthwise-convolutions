@@ -310,9 +310,9 @@ def gen_slice_files(config: BuildConfig) -> list[pathlib.Path]:
                     + f"// {fam.key}: K in [{klo}, {khi}], stride S={s}.\n"
                     + f'#include "{fam.header}"\n\n'
                     + f"void {fn}(int c, Dw1dExtents e, int k, {param_decl_list(fam)}, "
-                    + "cudaStream_t stream, Dw1dAxis axis)\n"
+                    + "cudaStream_t stream)\n"
                     + "{\n"
-                    + f"    {fam.cwalk}<{targs}>(c, k, {param_name_list(fam)}, e, stream, axis);\n"
+                    + f"    {fam.cwalk}<{targs}>(c, k, {param_name_list(fam)}, e, stream);\n"
                     + "}\n"
                 )
                 path = SLICES_DIR / slice_file_name(fam, s, bucket)
@@ -342,7 +342,7 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
                 fn = slice_fn_name(fam, s, bucket)
                 lines.append(
                     f"void {fn}(int c, Dw1dExtents e, int k, {param_decl_list(fam)}, "
-                    f"cudaStream_t stream, Dw1dAxis axis);\n"
+                    f"cudaStream_t stream);\n"
                 )
         lines.append("\n")
 
@@ -369,7 +369,7 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
                 kbranch = "if" if j == 0 else "else if"
                 fn = slice_fn_name(fam, s, bucket)
                 lines.append(
-                    f"        {kbranch} (k <= {khi})\n            {fn}(c, e, k, {param_name_list(fam)}, stream, axis);\n"
+                    f"        {kbranch} (k <= {khi})\n            {fn}(c, e, k, {param_name_list(fam)}, stream);\n"
                 )
             lines.append("    }\n")
         lines.append(
