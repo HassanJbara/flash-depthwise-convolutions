@@ -25,7 +25,7 @@ __device__ __forceinline__ void pipe_load_h2(typename Dw1dPair<E>::P *dst, const
         T = 1;
     else
         T = Targ;
-    constexpr int r = Causal ? K - 1 : K / 2;
+    constexpr int r = dw1d_padding_left(K, Causal);
     const int SW = (DBT * RX - 1) * S + K;
     const long long leadingIdx = line / T;
     const long long trailingIdx = line % T;
@@ -147,7 +147,7 @@ __global__ void dw1d_scalar_c3(const E *__restrict__ x, const E *__restrict__ w,
 
     for (int i = ty; i < SW; i += blockDim.y)
     {
-        const int workingIdx = workingStart * S + i - (Causal ? K - 1 : K / 2);
+        const int workingIdx = workingStart * S + i - dw1d_padding_left(K, Causal);
         sm[i * 3 + ch] = (workingIdx >= 0 && workingIdx < D)
                              ? Dw1dPair<E>::to_f(x[baseIn + (long long)workingIdx * strideIn])
                              : 0.f;
@@ -229,7 +229,7 @@ static void dispatch_smem_pipe_h2_dbf(int k, const E *x, const E *w, E *o, Dw1dE
         }
         else
         {
-            dispatch_smem_pipe_h2_dbf<C, DBF, S, G, K + 2, Khi, E, Causal>(k, x, w, o, e, stream);
+            dispatch_smem_pipe_h2_dbf<C, DBF, S, G, K + 1, Khi, E, Causal>(k, x, w, o, e, stream);
         }
     }
 }

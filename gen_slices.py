@@ -5,12 +5,12 @@ extern-decl + _mt router header fragments they're called from.
 Why this exists: supporting stride S in {1,2,3,4} made each slice TU compile ~5x slower
 (measured: 2min -> 11min per K-bucket) because all 4 S values were being instantiated inside
 one TU. Splitting further by S restores per-TU compile time to baseline (measured: ~2min),
-but hand-maintaining K-bucket x S-value x 8-kernel-family slice files (128 total) is not
-practical by hand. This script is the single source of truth for that split -- change
-K_BUCKETS/S_VALUES/FAMILIES here and rerun to change the granularity everywhere at once.
+but hand-maintaining the kernel-family x K-bucket x stride files is not practical.
+Each bucket contains at most eight actual K values, keeping per-TU work bounded when
+both odd and even K are supported. This script is the single source of truth for the split.
 
 Usage: python gen_slices.py   (regenerates slices/slice_*.cu and kernels/*_slices.gen.cuh;
-safe to rerun any time, e.g. from build_dw_1d_ext.py before every build.)
+safe to rerun any time, e.g. from setup.py before every build.)
 """
 
 from __future__ import annotations
@@ -32,29 +32,36 @@ BANNER = (
 
 @dataclass
 class BuildConfig:
-    k_min: int = 3
-    k_max: int = 127
+    k_min: int = 2
+    k_max: int = 128
     c_step: int = 32
     c_max: int = 128
     s_values: list[int] = field(default_factory=lambda: [1, 2, 3, 4])
     k_buckets: list[tuple[int, int, int]] = field(default_factory=list)
+    k_bucket_size: int = 8
 
     def __post_init__(self):
+        if self.k_min < 2 or self.k_max < self.k_min:
+            raise ValueError("K range must start at 2 or greater and have k_max >= k_min")
+        if self.k_bucket_size < 1:
+            raise ValueError("k_bucket_size must be positive")
         if not self.k_buckets:
             self.generate_k_buckets()
 
-    def generate_k_buckets(self, increment: int = 16):
-        """Split [k_min, k_max] across odd numbers into chunks."""
+    def generate_k_buckets(self, increment: int | None = None):
+        """Split the inclusive integer K range into bounded chunks."""
+        if increment is None:
+            increment = self.k_bucket_size
+        if increment < 1:
+            raise ValueError("bucket increment must be positive")
         self.k_buckets.clear()
         k = self.k_min
         while k <= self.k_max:
             klo = k
             target_khi = klo + increment - 1
             khi = min(target_khi, self.k_max)
-            if khi < self.k_max and khi % 2 == 0:
-                khi -= 1
             self.k_buckets.append((len(self.k_buckets), klo, khi))
-            k = khi + 2
+            k = khi + 1
 
 
 @dataclass
@@ -373,7 +380,8 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
                 )
             lines.append("    }\n")
         lines.append(
-            '    else\n        throw std::invalid_argument("stride not included in this build");\n'
+            ("    else\n        " if strides else "    ")
+            + 'throw std::invalid_argument("stride not included in this build");\n'
         )
         lines.append("}\n\n")
 
@@ -388,15 +396,19 @@ def parse_args() -> argparse.Namespace:
         description="Generate slice files and configuration headers."
     )
     parser.add_argument(
-        "--k-min", "--k_min", dest="k_min", type=int, default=3, help="Minimum K (odd)"
+        "--k-min", "--k_min", dest="k_min", type=int, default=2, help="Minimum K"
     )
     parser.add_argument(
         "--k-max",
         "--k_max",
         dest="k_max",
         type=int,
-        default=127,
-        help="Maximum K (odd)",
+        default=128,
+        help="Maximum K",
+    )
+    parser.add_argument(
+        "--k-bucket-size", "--k_bucket_size", type=int, default=8,
+        help="Maximum number of K values per translation unit",
     )
     parser.add_argument(
         "--c-step",
@@ -427,11 +439,12 @@ def parse_args() -> argparse.Namespace:
 
 
 def main(
-    k_min: int = 3,
-    k_max: int = 127,
+    k_min: int = 2,
+    k_max: int = 128,
     c_step: int = 32,
     c_max: int = 128,
     s_values: list[int] | None = None,
+    k_bucket_size: int = 8,
 ) -> None:
     if s_values is None:
         s_values = [1, 2, 3, 4]
@@ -442,6 +455,7 @@ def main(
         c_step=c_step,
         c_max=c_max,
         s_values=s_values,
+        k_bucket_size=k_bucket_size,
     )
     gen_config_header(config)
     written = gen_slice_files(config)
@@ -464,7 +478,8 @@ def main(
     gen_router_header(back_h2, "dw_1d_back_slices_h2.gen.cuh", config)
     print(
         f"generated dw_1d_config.gen.cuh + {len(written)} slice files + 3 router headers "
-        f"(k_min={k_min}, k_max={k_max}, c_step={c_step}, c_max={c_max}, s_values={s_values})"
+        f"(k_min={k_min}, k_max={k_max}, c_step={c_step}, c_max={c_max}, "
+        f"s_values={s_values}, k_bucket_size={k_bucket_size})"
     )
 
 
@@ -476,4 +491,5 @@ if __name__ == "__main__":
         c_step=args.c_step,
         c_max=args.c_max,
         s_values=args.s_values,
+        k_bucket_size=args.k_bucket_size,
     )

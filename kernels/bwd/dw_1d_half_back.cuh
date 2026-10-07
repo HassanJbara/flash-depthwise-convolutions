@@ -48,7 +48,7 @@ __launch_bounds__(CB *DBT, 2) // guarantee >=2 blocks/SM (cap regs to 65536/(512
         T = 1;
     else
         T = Targ;
-    constexpr int r = Causal ? K - 1 : K / 2;
+    constexpr int r = dw1d_padding_left(K, Causal);
     const int Ch = C / 2;
     const int ch = threadIdx.x;
     const int c = blockIdx.z * CB + ch;
@@ -168,7 +168,7 @@ static void dispatch_dW_h2_r(int k, const E *x, const E *v, float *dW, Dw1dExten
             }
         }
         else
-            dispatch_dW_h2_r<C, DBF, S, KC, K + 2, Khi, Causal, E>(k, x, v, dW, e, stream);
+            dispatch_dW_h2_r<C, DBF, S, KC, K + 1, Khi, Causal, E>(k, x, v, dW, e, stream);
     }
 }
 
@@ -247,7 +247,7 @@ __global__ void dw1d_dX_h2(const E *__restrict__ w, const E *__restrict__ v,
         T = 1;
     else
         T = Targ;
-    constexpr int r = Causal ? K - 1 : K / 2;
+    constexpr int r = dw1d_padding_left(K, Causal);
     const int Ch = C / 2;
     const int ch = threadIdx.x;
     const int c = blockIdx.z * CB + ch;
@@ -349,7 +349,7 @@ static void dispatch_dX_h2(int k, const E *w, const E *v, E *dX, Dw1dExtents e,
                 dw1d_dX_h2<K, RX, CBH, DBF, S, false, E, Causal><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
         }
         else
-            dispatch_dX_h2<C, DBF, S, K + 2, Khi, Causal, E>(k, w, v, dX, e, stream);
+            dispatch_dX_h2<C, DBF, S, K + 1, Khi, Causal, E>(k, w, v, dX, e, stream);
     }
 }
 
@@ -402,7 +402,7 @@ __global__ void dw1d_back_scalar_c3(const E *__restrict__ x, const E *__restrict
                 float acc = 0.f;
                 for (int kx = 0; kx < K; ++kx)
                 {
-                    const int source = pos + (Causal ? K - 1 : K / 2) - kx;
+                    const int source = pos + dw1d_padding_left(K, Causal) - kx;
                     if (source >= 0 && source % S == 0 && source / S < Dout)
                         acc = fmaf(Dw1dPair<E>::to_f(v[vbase + (long long)(source / S) * pitch]),
                                    Dw1dPair<E>::to_f(w[kx * 3 + ch]), acc);
@@ -417,7 +417,7 @@ __global__ void dw1d_back_scalar_c3(const E *__restrict__ x, const E *__restrict
                 const float vv = Dw1dPair<E>::to_f(v[vbase + (long long)pos * pitch]);
                 for (int kx = 0; kx < K; ++kx)
                 {
-                    const int source = pos * S + kx - (Causal ? K - 1 : K / 2);
+                    const int source = pos * S + kx - dw1d_padding_left(K, Causal);
                     if (source >= 0 && source < D)
                         atomicAdd(&dwp[kx * 3 + ch], vv * Dw1dPair<E>::to_f(x[xbase + (long long)source * pitch]));
                 }

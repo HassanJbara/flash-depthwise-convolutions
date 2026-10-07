@@ -95,7 +95,12 @@ enum class Dw1dAxis
     Z, //  --> T = product of the two trailing
 };
 
-constexpr int dw1d_stride_dout(int D, int S) { return (D - 1) / S + 1; } // same-padding, matching PyTorch Conv1d.
+__host__ __device__ constexpr int dw1d_padding_left(int K, bool causal = false)
+{
+    return causal ? K - 1 : (K - 1) / 2;
+}
+
+constexpr int dw1d_stride_dout(int D, int S) { return (D - 1) / S + 1; } // fixed total padding K-1.
 
 // The four quantities a 1D pass actually needs. Spatial extents are otherwise unconstrained --
 // nothing here assumes a square/cubic tensor, which is what lets a strided pass along one axis
@@ -163,7 +168,7 @@ constexpr int dw1d_back_g_for(int d)
 // The dispatch_{fused_back_f32,dW_f32_r} above are the innermost K-walk (templated on
 // <C,D,...>, like dw_1d.cuh's dispatch_smem_f32_cd). Wrap them in a D-walk then a C-walk
 // so the caller passes only the runtime shape (c,d,k), exactly like dispatch_smem_f32.
-// K is selected at runtime by the recursive compile-time walk over odd K in [Klo,Khi].
+// K is selected at runtime by the recursive compile-time walk over integer K in [Klo,Khi].
 
 // gen_slices.py generates one slice_*.cu per (K-bucket, stride) combination for each of the
 // 3 f32 backward kernel families (fused/dW_r/dX), plus the extern decls and _mt routers

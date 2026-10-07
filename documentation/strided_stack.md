@@ -133,6 +133,7 @@ All of the following is committed.
 | Module layer: antialias + pointwise | done | antialias vs blur reference passes @S=2,3; all `pw` placements shape-checked |
 | Transposed / upsampling op | done | reuses the `dX` gather unchanged (no weight flip, zero new instantiations); 88/88 harness checks, f32+h2 × S=1–4 × rect/3D |
 | `Dw1dAxis` → `bool TrivialT` | done | 544/544 dump hashes bit-identical; harness build ~2m36 → ~1m50 |
+| Native even K | done | K=2..128; phased direct-kernel checks, 166 stride-1 and 60 stride-4 API checks; sampled odd-K packed assembly unchanged |
 
 Coverage across the checks includes extreme anisotropy (128×7, 7×128), non-cubic 3D on all three
 axes, odd extents, `Dwork < K`, and strides 1–4.
@@ -220,10 +221,11 @@ TORCH_CUDA_ARCH_LIST="8.9" MAX_JOBS=$(nproc) pip install -e . --no-build-isolati
 pytest tests/test_integration.py -q
 ```
 
-[`tests/test_integration.py`](../tests/test_integration.py) compares against `F.conv2d` with
-`groups=C`. Our convention (`pad = K//2`, output `floor((D-1)/S)+1`) coincides *exactly* with
-`F.conv2d(padding=K//2, stride=S)` for odd K, so these are exact comparisons against an
-independent implementation.
+[`tests/test_integration.py`](../tests/test_integration.py) compares against grouped PyTorch
+convolution after explicit zero padding: `left=(K-1)//2`, `right=K-1-left`. This matches
+`padding="same"` at stride 1 for either parity and keeps that fixed padding at stride >1.
+Output remains `floor((D-1)/S)+1`. Odd K also matches numeric `padding=K//2` exactly;
+even K does not. Transposed references use the adjoint's asymmetric crop.
 
 Note `dw_1d_fused` output shape changed semantics: it used to be `empty_like(x)` and now shrinks
 per axis. Unchanged at the default `stride_w = stride_h = 1`.
@@ -254,9 +256,9 @@ DepthwiseConv1d(channels, kernel_size,
   Applied to both `w` and `w2` in the fused path. Taps are rebuilt each forward rather than held
   in a registered buffer — they are `Kb` elements, and this keeps dtype/device tracking free under
   autocast.
-- Not implemented: the planned explicit validation that `K_eff` is odd, ≤ 127, and ≤ the working
-  extent. `Kb` odd is enforced, which keeps `K_eff` odd for odd `K`; the other two surface as
-  dispatch errors from the extension instead of `ValueError`s.
+- `Kb` must remain odd, so `K_eff = K + Kb - 1` preserves the learned kernel's parity.
+  The extension validates `K_eff` against the compiled K range (normally [2,128]); a blur can
+  exceed that range even if the learned K is supported. Working extents smaller than K are valid.
 - Level 3 is documentation only: stride-1 blocks are the fused-path-eligible ones, so
   concentrating stride into one layer per stage keeps residuals shape-trivial. No enforcement.
 
@@ -267,10 +269,6 @@ DepthwiseConv1d(channels, kernel_size,
   table bound rather than an algorithmic one. Probably the single biggest blocker to general
   applicability. Note the *multiple of 32* half of the rule bites early and unhelpfully: a
   `C = 8` test tensor fails with a dispatch error that says nothing about the module under test.
-- **Even kernel sizes.** Currently rejected (`K % 2 == 1`); the dispatch walk steps `K + 2` and
-  `gen_slices.py` buckets odd K only. The kernel bodies are parity-agnostic; only `r = K / 2`
-  assumes odd. Buys phase-centred decimation grids (matters for pixel-exact U-Net alignment), not
-  anti-aliasing. Cost is roughly doubling the instantiation tree.
 - **Adaptive SB retune.** Thresholds still key on the spatial extent, but the L2-resident working
   set is the *mid* plane, which shrinks under stride — so larger SB may now be affordable.
 

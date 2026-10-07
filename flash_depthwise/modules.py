@@ -52,8 +52,8 @@ class DepthwiseConv1d(torch.nn.Module):
         antialias: int | bool = False,
     ):
         super().__init__()
-        if kernel_size % 2 == 0:
-            raise ValueError(f"kernel_size must be odd, got {kernel_size}")
+        if kernel_size < 2:
+            raise ValueError(f"kernel_size must be >= 2, got {kernel_size}")
         self.channels = channels
         self.kernel_size = kernel_size
         self.axis = axis

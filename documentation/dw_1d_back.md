@@ -1,7 +1,7 @@
 # 1D depthwise conv BACKWARD (`dw_1d_back.cuh`) — design & findings
 
-Backward of the 1D depthwise conv on NHWC `x/v[N][D][D][C]`, weights `w[K][C]`, zero-padded, odd K
-in [3,127], stride S in {1,2,3,4}. `v = dL/dout` is the upstream gradient; we produce `dW[K][C]`
+Backward of the 1D depthwise conv on NHWC `x/v[N][D][D][C]`, weights `w[K][C]`, zero-padded, integer K
+in [2,128], stride S in {1,2,3,4}. `v = dL/dout` is the upstream gradient; we produce `dW[K][C]`
 and `dX[N][D][D][C]`. Axis-generic (W/H/Z) via the same `Dw1dAxis` template as the forward.
 
 The sliced standalone backward dispatchers accept independent spatial extents and per-axis stride
@@ -22,10 +22,21 @@ Build: `nvcc -arch=sm_89 -O3 --use_fast_math -DNVAL=64 main_back.cu -o /tmp/dwba
 Run: `/tmp/dwback64 [K iters warmup]` (no args = K sweep 3..127). Use `-DNVAL=64` for honest
 DRAM numbers (smaller N fits L2 and reports >roofline GB/s — a caching artifact).
 
-## Math (r = K/2, odd K)
+## Math (r = floor((K-1)/2))
+
+Forward, dX, dW, and fused backward use the same left-padding offset for both
+parities. Causal kernels instead use r=K-1. The following equations show stride 1:
 
 $$dW[k,c] = \sum_{n,\text{row},\text{col}} v[n,\text{row},\text{col},c]\cdot x[n,\text{row},\text{col}+k-r,c]$$
 $$dX[n,\text{row},\text{col}',c] = \sum_{k} v[n,\text{row},\text{col}'-k+r,c]\cdot w[k,c]$$
+
+For stride S, input position is `ipos = opos*S + k - r`; dX gathers only taps for
+which `ipos+r-k` is divisible by S and the resulting output index is in range.
+The existing window bounds and partial KC chunks work for even K without a new algorithm.
+Transposed convolution reuses this dX gather unchanged. Its even-K PyTorch reference
+is `conv_transpose` with zero numeric padding followed by cropping r from the start
+and K-1-r from the end of the working axis, rather than symmetric `padding=K//2`.
+That crop is only a test reference; production padding remains implicit in CUDA indexing.
 
 - **`dX` is gathered directly from `v` and `w`** by a dedicated kernel (`dw1d_dX_f32` / `dw1d_dX_h2`):
   every `(opos,kx)` tap maps to exactly one input position, so there is **no reversed-weight copy

@@ -1,8 +1,23 @@
 # 1D depthwise conv (`dw_1d.cuh`) — design & findings
 
 Op: 1D depthwise conv along ONE spatial axis of an NHWC tensor (2D `x[N][H][W][C]` or 3D
-`x[N][Z][H][W][C]`), weights `w[K][C]`, odd K in [3,127], same-style padding (`pad = K/2`), stride
+`x[N][Z][H][W][C]`), weights `w[K][C]`, integer K in [2,128], zero padding with
+`left = (K-1)//2`, `right = K-1-left`, stride
 `S` in {1,2,3,4}. Spatial extents are independent — nothing requires `H==W`.
+
+## Native even K and padding
+
+Even K uses the same CUDA kernels, not a weight-extension or PyTorch fallback.
+The kernel reads `x[o*S + k - left]`, zero-filling out-of-range positions.
+For K=4 the padding is `(left,right) = (1,2)`; odd K is unchanged.
+Total padding is K-1, so `Dout = (D-1)//S + 1` for either parity.
+
+At stride 1 this matches PyTorch `padding="same"`. PyTorch does not support that
+string mode at stride >1: the reference is explicit `F.pad` on the working axis,
+then grouped convolution with `padding=0, stride=S`. This fixed-padding convention
+is decimation of the stride-1 result, not input-size-dependent SAME padding.
+Numeric PyTorch `padding=K//2` is equivalent only for odd K; with even K it produces
+`Dout = D//S + 1` and shifts the alignment relative to our convention.
 
 ## Causal 1D forward
 
@@ -12,7 +27,7 @@ W-axis FP32 tiles. For output position `t`, tap `k` reads `x[t+k-(K-1)]`, with o
 positions zero-filled. The weight order matches grouped `F.conv1d` with `padding=K-1` and
 the output cropped to `L`.
 
-FP32, FP16, and BF16 are supported with odd K in the compiled range, stride 1, and the existing
+FP32, FP16, and BF16 are supported with either parity in the compiled range, stride 1, and the existing
 C=3 or multiple-of-32 channel counts. Backward computes both input and weight gradients using
 separate causal dX/dW kernels. The 16-bit paths accumulate in FP32 and cast dW once after its
 FP32 reduction. There is no bias or packed-sequence boundary handling yet; separate batch rows
@@ -67,6 +82,20 @@ generation leaves unchanged outputs untouched, so rebuilding the same configurat
 objects. This probe extension only supports its compiled K, stride, and channel range; rebuild
 with normal defaults before using other shapes.
 
+For the native even-K public-API probe (including odd-K regression cases):
+
+```sh
+DW1D_K_MIN=2 DW1D_K_MAX=4 DW1D_C_MAX=32 DW1D_S_VALUES=1 MAX_JOBS=4 python setup.py build_ext --inplace
+python -m pytest tests/test_integration.py -q -k even_k_probe
+```
+
+`DW1D_K_BUCKET_SIZE` (Makefile `K_BUCKET_SIZE`, generator `--k-bucket-size`) defaults
+to eight actual K values per TU. The full [2,128] range uses 16 buckets and 912 slice
+TUs; each stride remains separate. This keeps per-TU K cardinality comparable to the
+old odd-only build, although total K-dependent compile work roughly doubles. Use
+small K/channel/stride selections while iterating; no full compile is needed for
+each kernel change. Regenerating sources alone does not rebuild the installed extension.
+
 Further C=3 tuning can wait for a separate profiling pass. On the L40S with K=9/S=2,
 CUDA Graph replay took about 7.4 us for `[16,128,128,3]` and 690 us for
 `[128,256,256,3]` (151 MB of input plus output). `ncu` performance counters were unavailable
@@ -120,7 +149,8 @@ as wrappers because the generated slices and the PyTorch extension call them.
 
 ## Stride
 
-`Dout = (D-1)/S + 1`, matching PyTorch Conv1d with `pad = K/2`. Restricted to S in {1,2,3,4} to keep
+`Dout = (D-1)/S + 1`, with fixed total zero padding K-1 and left padding `(K-1)/2`.
+Restricted to S in {1,2,3,4} to keep
 a small closed dispatch set. `RX = dw1d_rx_for_s(S)` halves to 4 for S>=3, since Dout shrinks
 faster than a fixed-RX tile count can compensate. Stride needs its **own** slice split, not just K:
 instantiating all four S in one TU made each slice ~5x slower to compile (2 min -> 11 min). S=1 is

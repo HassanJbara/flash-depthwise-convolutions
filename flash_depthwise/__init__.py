@@ -32,7 +32,7 @@ _SENTINEL = "_flash_depthwise_registrations_done"
 
 def _dw1d_out_shape(x, axis, use_3d, stride):
     # Mirrors csrc/dw_1d_ext.cu: working_dim is the tensor dim whose extent shrinks to
-    # Dout=(D-1)//stride+1 at stride>1 (same-style padding, pad=K//2).
+    # Dout=(D-1)//stride+1 at stride>1 (fixed total padding K-1).
     working_dim = (3 - axis) if use_3d else (2 - axis)
     D = x.shape[working_dim]
     dout = (D - 1) // stride + 1

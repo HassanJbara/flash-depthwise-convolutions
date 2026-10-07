@@ -21,14 +21,18 @@ gen_slices = importlib.util.module_from_spec(_gen_slices_spec)
 sys.modules["gen_slices"] = gen_slices  # dataclass() needs sys.modules[cls.__module__]
 _gen_slices_spec.loader.exec_module(gen_slices)
 
-k_min = int(os.environ.get("DW1D_K_MIN", 3))
-k_max = int(os.environ.get("DW1D_K_MAX", 127))
+k_min = int(os.environ.get("DW1D_K_MIN", 2))
+k_max = int(os.environ.get("DW1D_K_MAX", 128))
+k_bucket_size = int(os.environ.get("DW1D_K_BUCKET_SIZE", 8))
 c_step = int(os.environ.get("DW1D_C_STEP", 32))
 c_max = int(os.environ.get("DW1D_C_MAX", 256))
 s_values = [
     int(s) for s in os.environ.get("DW1D_S_VALUES", "1 2 3 4").replace(",", " ").split()
 ]
-gen_slices.main(k_min=k_min, k_max=k_max, c_step=c_step, c_max=c_max, s_values=s_values)
+gen_slices.main(
+    k_min=k_min, k_max=k_max, c_step=c_step, c_max=c_max,
+    s_values=s_values, k_bucket_size=k_bucket_size,
+)
 
 sources = ["csrc/dw_1d_ext.cu"] + sorted(
     str(p.relative_to(ROOT)) for p in (ROOT / "slices").glob("slice_*.cu")

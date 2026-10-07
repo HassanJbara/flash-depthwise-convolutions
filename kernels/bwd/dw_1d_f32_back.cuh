@@ -55,7 +55,7 @@ __global__ void dw1d_dW_f32_r(const float *__restrict__ x, const float *__restri
         T = 1;
     else
         T = Targ;
-    constexpr int r = Causal ? K - 1 : K / 2;
+    constexpr int r = dw1d_padding_left(K, Causal);
     const int ch = threadIdx.x;
     const int c = blockIdx.z * CB + ch;
     const int tx = threadIdx.y;
@@ -152,7 +152,7 @@ static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, 
             }
         }
         else
-            dispatch_dW_f32_r<C, DBF, S, KC, K + 2, Khi, Causal>(k, x, v, dW, e, stream);
+            dispatch_dW_f32_r<C, DBF, S, KC, K + 1, Khi, Causal>(k, x, v, dW, e, stream);
     }
 }
 
@@ -216,7 +216,7 @@ __global__ void dw1d_dX_f32(const float *__restrict__ w, const float *__restrict
         T = 1;
     else
         T = Targ;
-    constexpr int r = Causal ? K - 1 : K / 2;
+    constexpr int r = dw1d_padding_left(K, Causal);
     const int ch = threadIdx.x;
     const int c = blockIdx.z * CB + ch;
     const int tx = threadIdx.y;
@@ -314,7 +314,7 @@ static void dispatch_dX_f32(int k, const float *w, const float *v, float *dX, Dw
                 dw1d_dX_f32<K, RX, CBF, DBF, S, false, Causal><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
         }
         else
-            dispatch_dX_f32<C, DBF, S, K + 2, Khi, Causal>(k, w, v, dX, e, stream);
+            dispatch_dX_f32<C, DBF, S, K + 1, Khi, Causal>(k, w, v, dX, e, stream);
     }
 }
 

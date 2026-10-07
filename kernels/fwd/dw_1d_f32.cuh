@@ -23,8 +23,8 @@
 //   grid.x = folded non-working dims (paired for C=3, S=2); grid.y = working tiles; grid.z = channels.
 //
 // Also generalized over a compile-time stride S: output extent along the working axis is
-// Dout = floor((D-1)/S)+1 (same-style padding, pad = K/2, matches PyTorch Conv1d stride
-// semantics). At S=1, Dout==D and this is bit-identical to the unstrided kernel it replaces
+// Dout = floor((D-1)/S)+1, with left padding (K-1)/2 and total padding K-1.
+// At S=1 this matches PyTorch same padding. Dout==D and this is bit-identical to the unstrided kernel it replaces
 // (SW=(DBT*RX-1)*S+K == DBT*RX+K-1, sm[(o0+rx)*S+kx] == sm[o0+rx+kx]).
 template <int K, int RX, int CB, int DBT, int S, bool TrivialT, int ROWS = 1, bool Causal = false>
 __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ w,
@@ -43,7 +43,7 @@ __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ 
                   // Keep this an int: nvcc proves the sign-extended value fits 32 bits and
                   // strength-reduces line/T, %T to a 32-bit divide. A long long param here
                   // forces full 64-bit division and costs up to 18% on the H pass.
-    constexpr int pad = Causal ? K - 1 : K / 2;
+    constexpr int pad = dw1d_padding_left(K, Causal);
     const int ch = threadIdx.x;
     const int c = blockIdx.z * CB + ch;
     const int ty = threadIdx.y;
@@ -138,7 +138,7 @@ static void dispatch_smem_f32_dbf(int k, const float *x, const float *w, float *
                 dw1d_f32<K, RX, CBF, DBF, S, false, ROWS, Causal><<<g, b, 0, stream>>>(x, w, o, C, e.dwork, e.dout, e.t, e.lines);
         }
         else
-            dispatch_smem_f32_dbf<C, DBF, S, K + 2, Khi, Causal>(k, x, w, o, e, stream);
+            dispatch_smem_f32_dbf<C, DBF, S, K + 1, Khi, Causal>(k, x, w, o, e, stream);
     }
 }
 

@@ -3,9 +3,9 @@
 Run after building the extension:
     pytest tests/test_integration.py -q
 
-The reference is torch's own grouped conv2d. Our padding convention (pad = K//2, output
-extent floor((D-1)/S)+1) matches F.conv2d with padding=K//2 exactly for odd K, so the
-comparison is exact rather than approximate.
+The reference uses grouped PyTorch convolution with explicit zero padding:
+left=(K-1)//2, right=K-1-left. This matches padding="same" at stride 1
+for odd and even K, and keeps the same fixed padding when striding.
 """
 
 import math
@@ -35,18 +35,22 @@ DEV = "cuda"
 
 
 def ref_dw1d(x_nhwc, w_kc, axis, stride):
-    """Reference 1D depthwise along one spatial axis of an NHWC tensor."""
-    n, h, wdt, c = x_nhwc.shape
+    """Reference along one spatial axis of an NHWC or NZHWC tensor."""
+    rank = x_nhwc.ndim - 2
+    c = x_nhwc.shape[-1]
     k = w_kc.shape[0]
-    x = x_nhwc.permute(0, 3, 1, 2).contiguous()  # NCHW
-    wt = w_kc.t().contiguous()  # (C, K)
-    if axis == 0:  # W is the last spatial dim
-        weight = wt.reshape(c, 1, 1, k)
-        out = F.conv2d(x, weight, stride=(1, stride), padding=(0, k // 2), groups=c)
-    else:  # axis == 1 -> H
-        weight = wt.reshape(c, 1, k, 1)
-        out = F.conv2d(x, weight, stride=(stride, 1), padding=(k // 2, 0), groups=c)
-    return out.permute(0, 2, 3, 1).contiguous()
+    x = x_nhwc.movedim(-1, 1).contiguous()
+    support = [1] * rank
+    support[-1 - axis] = k
+    weight = w_kc.t().contiguous().reshape(c, 1, *support)
+    padding = [0] * (2 * rank)
+    padding[2 * axis] = (k - 1) // 2
+    padding[2 * axis + 1] = k - 1 - padding[2 * axis]
+    strides = [1] * rank
+    strides[-1 - axis] = stride
+    conv = F.conv3d if rank == 3 else F.conv2d
+    out = conv(F.pad(x, padding), weight, stride=strides, groups=c)
+    return out.movedim(1, -1).contiguous()
 
 
 def ref_dw1d_causal(x_nlc, w_kc):
@@ -62,37 +66,31 @@ def ref_dw1d_causal(x_nlc, w_kc):
 
 
 def ref_dw1d_transposed(x_nhwc, w_kc, axis, stride, output_padding=0):
-    """Reference transposed 1D depthwise.
-
-    Our transposed op is the gradient of our forward conv w.r.t. its input, and
-    F.conv_transpose2d is defined as exactly that for the SAME weight -- so no weight
-    flip is involved and the comparison is exact for odd K.
-    """
-    c = x_nhwc.shape[3]
+    """Adjoint of the explicitly padded forward; no weight flip is needed."""
+    rank = x_nhwc.ndim - 2
+    c = x_nhwc.shape[-1]
     k = w_kc.shape[0]
-    x = x_nhwc.permute(0, 3, 1, 2).contiguous()  # NCHW
-    wt = w_kc.t().contiguous()  # (C, K)
-    if axis == 0:  # W
-        weight = wt.reshape(c, 1, 1, k)
-        out = F.conv_transpose2d(
-            x,
-            weight,
-            stride=(1, stride),
-            padding=(0, k // 2),
-            output_padding=(0, output_padding),
-            groups=c,
-        )
-    else:  # H
-        weight = wt.reshape(c, 1, k, 1)
-        out = F.conv_transpose2d(
-            x,
-            weight,
-            stride=(stride, 1),
-            padding=(k // 2, 0),
-            output_padding=(output_padding, 0),
-            groups=c,
-        )
-    return out.permute(0, 2, 3, 1).contiguous()
+    support = [1] * rank
+    support[-1 - axis] = k
+    weight = w_kc.t().contiguous().reshape(c, 1, *support)
+    strides = [1] * rank
+    strides[-1 - axis] = stride
+    extra = [0] * rank
+    extra[-1 - axis] = output_padding
+    conv = F.conv_transpose3d if rank == 3 else F.conv_transpose2d
+    out = conv(
+        x_nhwc.movedim(-1, 1).contiguous(),
+        weight,
+        stride=strides,
+        output_padding=extra,
+        groups=c,
+    )
+    left = (k - 1) // 2
+    right = k - 1 - left
+    working_dim = out.ndim - 1 - axis
+    crop = [slice(None)] * out.ndim
+    crop[working_dim] = slice(left, out.shape[working_dim] - right)
+    return out[tuple(crop)].movedim(1, -1).contiguous()
 
 
 def rand_nhwc(n, h, w, c, dtype=torch.float32):
@@ -118,6 +116,179 @@ def blur_weight_reference(w, antialias):
 
 
 SHAPES = [(2, 64, 64), (2, 64, 32), (2, 32, 64), (2, 128, 7), (2, 7, 128), (2, 40, 72)]
+
+EVEN_FORWARD_OPS = {
+    torch.float32: dw_1d,
+    torch.float16: dw_1d_half_pipe,
+    torch.bfloat16: dw_1d_bf16,
+}
+EVEN_TRANSPOSED_OPS = {
+    torch.float32: dw_1d_transposed,
+    torch.float16: dw_1d_transposed_half,
+    torch.bfloat16: dw_1d_transposed_bf16,
+}
+EVEN_FUSED_OPS = {
+    torch.float32: dw_1d_fused,
+    torch.float16: dw_1d_fused_half,
+    torch.bfloat16: dw_1d_fused_bf16,
+}
+EVEN_DTYPES = [torch.float32, torch.float16, torch.bfloat16]
+
+
+def check_even_result(got, expected, tensors, references):
+    tolerance = {torch.float32: 1e-4, torch.float16: 1e-2, torch.bfloat16: 5e-2}[
+        got.dtype
+    ]
+    torch.testing.assert_close(got.float(), expected, rtol=tolerance, atol=tolerance)
+    grad = torch.randn_like(got)
+    got.backward(grad)
+    expected.backward(grad.float())
+    for tensor, reference in zip(tensors, references):
+        torch.testing.assert_close(
+            tensor.grad.float(),
+            reference.grad,
+            rtol=max(1e-3, tolerance),
+            atol=max(1e-3, tolerance),
+        )
+
+
+@pytest.mark.parametrize("k", [2, 3, 4], ids=["k2", "k3", "k4"])
+@pytest.mark.parametrize("channels", [3, 32], ids=["c3", "c32"])
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+@pytest.mark.parametrize("spatial,axis", [((1, 7), 0), ((3, 7), 1), ((5, 3, 7), 2)])
+def test_even_k_probe_forward_backward(k, channels, dtype, spatial, axis):
+    x = torch.randn(1, *spatial, channels, device=DEV, dtype=dtype, requires_grad=True)
+    weight = torch.randn(k, channels, device=DEV, dtype=dtype, requires_grad=True)
+    ref_x = x.detach().float().requires_grad_()
+    ref_weight = weight.detach().float().requires_grad_()
+    got = EVEN_FORWARD_OPS[dtype](x, weight, axis, len(spatial) == 3, 1)
+    expected = ref_dw1d(ref_x, ref_weight, axis, 1)
+    check_even_result(got, expected, [x, weight], [ref_x, ref_weight])
+
+
+@pytest.mark.parametrize("k", [2, 3, 4], ids=["k2", "k3", "k4"])
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+@pytest.mark.parametrize("channels", [3, 32], ids=["c3", "c32"])
+@pytest.mark.parametrize("length", [1, 7])
+def test_even_k_probe_causal(k, dtype, channels, length):
+    x = torch.randn(1, length, channels, device=DEV, dtype=dtype, requires_grad=True)
+    weight = torch.randn(k, channels, device=DEV, dtype=dtype, requires_grad=True)
+    ref_x = x.detach().float().requires_grad_()
+    ref_weight = weight.detach().float().requires_grad_()
+    check_even_result(
+        dw_1d_causal(x, weight),
+        ref_dw1d_causal(ref_x, ref_weight),
+        [x, weight],
+        [ref_x, ref_weight],
+    )
+
+
+@pytest.mark.parametrize("k", [2, 3, 4], ids=["k2", "k3", "k4"])
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+@pytest.mark.parametrize("channels", [3, 32], ids=["c3", "c32"])
+@pytest.mark.parametrize("use_3d", [False, True])
+def test_even_k_probe_transposed(k, dtype, channels, use_3d):
+    spatial = (3, 5, 7) if use_3d else (3, 7)
+    axis = 2 if use_3d else 0
+    x = torch.randn(1, *spatial, channels, device=DEV, dtype=dtype, requires_grad=True)
+    weight = torch.randn(k, channels, device=DEV, dtype=dtype, requires_grad=True)
+    ref_x = x.detach().float().requires_grad_()
+    ref_weight = weight.detach().float().requires_grad_()
+    got = EVEN_TRANSPOSED_OPS[dtype](x, weight, axis, use_3d, 1, 0)
+    expected = ref_dw1d_transposed(ref_x, ref_weight, axis, 1)
+    check_even_result(got, expected, [x, weight], [ref_x, ref_weight])
+
+
+@pytest.mark.parametrize("k", [2, 3, 4], ids=["k2", "k3", "k4"])
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+@pytest.mark.parametrize("channels", [3, 32], ids=["c3", "c32"])
+@pytest.mark.parametrize("use_3d", [False, True])
+def test_even_k_probe_fused(k, dtype, channels, use_3d):
+    spatial = (3, 5, 7) if use_3d else (5, 7)
+    x = torch.randn(3, *spatial, channels, device=DEV, dtype=dtype, requires_grad=True)
+    weight_w = torch.randn(k, channels, device=DEV, dtype=dtype, requires_grad=True)
+    weight_h = torch.randn_like(weight_w, requires_grad=True)
+    ref_x = x.detach().float().requires_grad_()
+    ref_w = weight_w.detach().float().requires_grad_()
+    ref_h = weight_h.detach().float().requires_grad_()
+    got = EVEN_FUSED_OPS[dtype](x, weight_w, weight_h, use_3d, 1, 1)
+    mid = ref_dw1d(ref_x, ref_w, 0, 1)
+    expected = ref_dw1d(mid.to(dtype).float(), ref_h, 1, 1)
+    check_even_result(got, expected, [x, weight_w, weight_h], [ref_x, ref_w, ref_h])
+
+
+def test_even_k_probe_alignment():
+    x = torch.zeros(1, 1, 5, 3, device=DEV)
+    x[:, :, 2, :] = 1
+    weight = torch.arange(1, 5, device=DEV, dtype=x.dtype)[:, None].expand(4, 3)
+    got = dw_1d(x, weight)
+    expected = torch.tensor([4, 3, 2, 1, 0], device=DEV, dtype=x.dtype)
+    torch.testing.assert_close(got, expected[None, None, :, None].expand_as(got))
+    same = F.conv2d(
+        x.movedim(-1, 1), weight.t().reshape(3, 1, 1, 4), padding="same", groups=3
+    ).movedim(1, -1)
+    torch.testing.assert_close(ref_dw1d(x, weight, 0, 1), same)
+
+
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+def test_even_k_probe_module(dtype):
+    x = torch.randn(1, 3, 7, 3, device=DEV, dtype=dtype)
+    module = DepthwiseConv1d(3, 2, antialias=3).to(device=DEV, dtype=dtype)
+    torch.testing.assert_close(
+        module(x), EVEN_FORWARD_OPS[dtype](x, module.taps(dtype))
+    )
+
+
+@pytest.mark.parametrize("k", [2, 4], ids=["k2", "k4"])
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+@pytest.mark.parametrize("channels", [3, 32], ids=["c3", "c32"])
+@pytest.mark.parametrize("stride", [2, 3, 4], ids=["s2", "s3", "s4"])
+@pytest.mark.parametrize("spatial,axis", [((3, 7), 0), ((3, 7), 1), ((3, 5, 7), 2)])
+def test_even_k_strided(k, dtype, channels, stride, spatial, axis):
+    use_3d = len(spatial) == 3
+    x = torch.randn(1, *spatial, channels, device=DEV, dtype=dtype, requires_grad=True)
+    weight = torch.randn(k, channels, device=DEV, dtype=dtype, requires_grad=True)
+    ref_x = x.detach().float().requires_grad_()
+    ref_weight = weight.detach().float().requires_grad_()
+    got = EVEN_FORWARD_OPS[dtype](x, weight, axis, use_3d, stride)
+    expected = ref_dw1d(ref_x, ref_weight, axis, stride)
+    check_even_result(got, expected, [x, weight], [ref_x, ref_weight])
+    for output_padding in range(stride):
+        small = torch.randn_like(got, requires_grad=True)
+        taps = weight.detach().clone().requires_grad_()
+        ref_small = small.detach().float().requires_grad_()
+        ref_taps = taps.detach().float().requires_grad_()
+        up = EVEN_TRANSPOSED_OPS[dtype](
+            small, taps, axis, use_3d, stride, output_padding
+        )
+        ref_up = ref_dw1d_transposed(ref_small, ref_taps, axis, stride, output_padding)
+        check_even_result(up, ref_up, [small, taps], [ref_small, ref_taps])
+        if dtype == torch.float32 and up.shape == x.shape:
+            torch.testing.assert_close(
+                (got.detach() * small.detach()).sum(),
+                (x.detach() * up.detach()).sum(),
+                rtol=1e-4,
+                atol=1e-3,
+            )
+
+
+@pytest.mark.parametrize("k", [2, 4], ids=["k2", "k4"])
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+@pytest.mark.parametrize("channels", [3, 32], ids=["c3", "c32"])
+@pytest.mark.parametrize("stride", [2, 3, 4], ids=["s2", "s3", "s4"])
+@pytest.mark.parametrize("use_3d", [False, True])
+def test_even_k_strided_fused(k, dtype, channels, stride, use_3d):
+    spatial = (3, 5, 7) if use_3d else (5, 7)
+    x = torch.randn(3, *spatial, channels, device=DEV, dtype=dtype, requires_grad=True)
+    weight_w = torch.randn(k, channels, device=DEV, dtype=dtype, requires_grad=True)
+    weight_h = torch.randn_like(weight_w, requires_grad=True)
+    ref_x = x.detach().float().requires_grad_()
+    ref_w = weight_w.detach().float().requires_grad_()
+    ref_h = weight_h.detach().float().requires_grad_()
+    got = EVEN_FUSED_OPS[dtype](x, weight_w, weight_h, use_3d, stride, stride)
+    mid = ref_dw1d(ref_x, ref_w, 0, stride)
+    expected = ref_dw1d(mid.to(dtype).float(), ref_h, 1, stride)
+    check_even_result(got, expected, [x, weight_w, weight_h], [ref_x, ref_w, ref_h])
 
 
 @pytest.mark.parametrize("k", [3, 9, 63, 127], ids=["k3", "k9", "k63", "k127"])
@@ -216,8 +387,8 @@ def test_causal_invalid_input():
         dw_1d_causal(x.unsqueeze(1), torch.randn(9, 32, device=DEV))
     with pytest.raises(RuntimeError, match="C must be"):
         dw_1d_causal(x[..., :4], torch.randn(9, 4, device=DEV))
-    with pytest.raises(RuntimeError, match="K must be odd"):
-        dw_1d_causal(x, torch.randn(8, 32, device=DEV))
+    with pytest.raises(RuntimeError, match="K must be"):
+        dw_1d_causal(x, torch.randn(1, 32, device=DEV))
 
 
 @pytest.mark.parametrize("stride", [2, 3])

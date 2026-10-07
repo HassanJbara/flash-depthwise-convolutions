@@ -4,6 +4,11 @@ Op: a 1D depthwise along W then an independent one along H on NHWC, with per-axi
 `out = conv_H(conv_W(x, w_w, s_w), w_h, s_h)`. Goal: both passes at ~ideal traffic (read input
 once, write output once = 2× data) while scaling gracefully to K=D.
 
+The public fused op supports integer K in [2,128], with both weight sets having the
+same K. Each pass uses left padding `(K-1)//2` and right padding `K-1-left`, so even
+K preserves the same output extents as odd K. The slab strategy, intermediate sizes,
+dtype precision, and backward crossover thresholds are unchanged.
+
 > **Recorded on an L4 (300 GB/s, 48 MB L2); the current box is an L40S (864 GB/s, 96 MB L2).**
 > The SB tuning below is a direct function of L2 size and is therefore stale — SB=16 (64 MB) no
 > longer exceeds L2. Re-measure before trusting the SB defaults.

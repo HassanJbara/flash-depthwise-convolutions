@@ -28,8 +28,6 @@
 // accumulation drops small terms at large K) and are down-converted to fp16 once at the end.
 
 #include "common.cuh" // unified both-axis kernel dw1d_f32 + Dw1dAxis + dispatch_smem_f32_cd + h2 pipe router
-// #include "dw_1d_back.cuh" // unified backward entries dispatch_back_f32 / dispatch_back_h2_accum, reused per axis
-// #include "fwd/dw_1d_f32.cuh"
 #include "bwd/dw_1d_f32_back.cuh"
 #include "bwd/dw_1d_half_back.cuh"
 
@@ -90,7 +88,7 @@ __global__ void dw1d_fused_back_f32_single(const float *__restrict__ x, const fl
         T = 1;
     else
         T = Targ; // int, not long long: see the divide-width note in dw1d_f32
-    const int r = K / 2;
+    const int r = dw1d_padding_left(K);
     const int ch = threadIdx.x;                   // channel within block
     const int c = blockIdx.z * CB + ch;           // global channel
     const int tx = threadIdx.y;                   // col-subtile within block
@@ -212,7 +210,7 @@ __global__ void dw1d_fused_back_h2_single(const E *__restrict__ x, const E *__re
         T = 1;
     else
         T = Targ; // int, not long long: see the divide-width note in dw1d_f32
-    const int r = K / 2;
+    const int r = dw1d_padding_left(K);
     const int Ch = C / 2;                         // half2-channels
     const int ch = threadIdx.x;                   // half2-channel within block
     const int c = blockIdx.z * CB + ch;           // global half2-channel
@@ -351,7 +349,7 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
         T = 1;
     else
         T = Targ; // int, not long long: see the divide-width note in dw1d_f32
-    const int r = K / 2;
+    const int r = dw1d_padding_left(K);
     const int Ch = C / 2;                              // half2-channels
     const int ch = threadIdx.x;                        // half2-channel within block
     const int c = blockIdx.z * CB + ch;                // global half2-channel
@@ -515,7 +513,7 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
         T = 1;
     else
         T = Targ; // int, not long long: see the divide-width note in dw1d_f32
-    const int r = K / 2;
+    const int r = dw1d_padding_left(K);
     const int ch = threadIdx.x;                        // channel within block
     const int c = blockIdx.z * CB + ch;                // global channel
     const int tx = threadIdx.y;                        // col-subtile within block
@@ -673,7 +671,7 @@ static void dispatch_fused_back_f32(int k, const float *x, const float *w, const
             }
         }
         else
-            dispatch_fused_back_f32<C, DBF, S, K + 2, Khi>(k, x, w, v, dW, dX, e, stream);
+            dispatch_fused_back_f32<C, DBF, S, K + 1, Khi>(k, x, w, v, dW, dX, e, stream);
     }
 }
 
@@ -935,7 +933,7 @@ static void dispatch_fused_back_h2(int k, const E *x, const E *w, const E *v,
             }
         }
         else
-            dispatch_fused_back_h2<C, DBF, S, K + 2, Khi>(k, x, w, v, dW, dX, e, stream);
+            dispatch_fused_back_h2<C, DBF, S, K + 1, Khi>(k, x, w, v, dW, dX, e, stream);
     }
 }
 
