@@ -2,6 +2,21 @@
 
 #include "../common.cuh"
 
+// Occupancy-adaptive KC knobs for dw1d_dW_h2_r's dispatcher (see the tuning notes at the
+// dispatch site): SMEM_BUDGET is the per-block smem target for a 2-block SM (~ half the
+// per-SM carveout minus reserve), KCREG the register-driven 2-block cap for the xr[]
+// staging at RX=8. sm_89/L40S (~100KB smem/SM) measured 50176/10; re-measured on
+// A100/sm_80 (164KB smem/SM): budget 81920 lets the large-K window + partial fit 2x
+// under the carveout (KCc 5 -> 16 at K=127, dW +24%), and KCreg 16 wins at every
+// measured K (5.77 -> 5.36 ms @K63; 11.74 -> 9.48 @K127 on N64 256x256). Macro-overridable
+// (-D) so other SMs can re-derive them without editing code.
+#ifndef DW1D_DW_H2_SMEM_BUDGET
+#define DW1D_DW_H2_SMEM_BUDGET 81920
+#endif
+#ifndef DW1D_DW_H2_KCREG
+#define DW1D_DW_H2_KCREG 16
+#endif
+
 // ============================================================================
 // FP16 (half2) backward — mirrors the f32 trio above.
 // ============================================================================
@@ -143,9 +158,9 @@ static void dispatch_dW_h2_r(int k, const E *x, const E *v, float *dW, Dw1dExten
             // RX=8 on sm_89, KC>10 spills past the 64-reg/thread 2-block ceiling into 1 block). Take
             // the smaller cap; large K is smem-bound (KC shrinks), mid/small K is register-bound (KC=10).
             constexpr int winB = (int)((SW + DB) * CBH * sizeof(typename Dw1dPair<E>::P));
-            constexpr int budget = 50176; // per-block smem target for a 2-block SM (~100KB minus reserve)
+            constexpr int budget = DW1D_DW_H2_SMEM_BUDGET; // per-block smem target for a 2-block SM
             constexpr int KCsmem = (budget - winB) / (int)(CBH * sizeof(float2));
-            constexpr int KCreg = 10; // register-driven 2-block cap for xr[] (RX=8)
+            constexpr int KCreg = DW1D_DW_H2_KCREG; // register-driven 2-block cap for xr[] (RX=8)
             constexpr int KClim = KCsmem < KCreg ? KCsmem : KCreg;
             constexpr int KCcap = (KC < K ? KC : K); // never exceed the requested cap or K
             constexpr int KCc = KClim < 1 ? 1 : (KClim < KCcap ? KClim : KCcap);

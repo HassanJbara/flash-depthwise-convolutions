@@ -29,9 +29,13 @@ c_max = int(os.environ.get("DW1D_C_MAX", 256))
 s_values = [
     int(s) for s in os.environ.get("DW1D_S_VALUES", "1 2 3 4").replace(",", " ").split()
 ]
+dtypes = [
+    t for t in os.environ.get("DW1D_DTYPES", "f32 fp16 bf16").replace(",", " ").split()
+]
 gen_slices.main(
     k_min=k_min, k_max=k_max, c_step=c_step, c_max=c_max,
     s_values=s_values, k_bucket_size=k_bucket_size,
+    dtypes=dtypes,
 )
 
 sources = ["csrc/dw_1d_ext.cu"] + sorted(

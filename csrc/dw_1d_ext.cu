@@ -50,6 +50,10 @@ static inline int dw1d_spatial_of(const torch::stable::Tensor &x, bool use_3d, i
     return rank;
 }
 
+// ---- f32 ops (guarded by DW1D_DTYPES_F32 from the DW1D_DTYPES build filter; the h2
+// template ops below are guarded per-dtype at their implicit instantiations, and all
+// guards mirror gen_slices.py's family filter so a reduced wheel links) -------------
+#if DW1D_DTYPES_F32
 torch::stable::Tensor dw_1d_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
@@ -185,6 +189,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda(
                                 N, stream, Dw1dAxis::W);
     return std::make_tuple(dX, dW);
 }
+#endif // DW1D_DTYPES_F32
 
 template <typename E>
 torch::stable::Tensor dw_1d_causal_cuda_h2(
@@ -269,6 +274,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda_
     return std::make_tuple(dX, dW);
 }
 
+#if DW1D_DTYPES_F32
 torch::stable::Tensor dw_1d_fused_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w_w,
@@ -325,17 +331,24 @@ torch::stable::Tensor dw_1d_fused_cuda(
     const float *w_h_ptr = w_h_contig.const_data_ptr<float>();
     float *out_ptr = out.mutable_data_ptr<float>();
 
-    // Same adaptive slab size the old square path picked, keyed off the larger spatial extent.
+    // Slab size, keyed off the larger spatial extent. Re-tuned on A100/sm_80 (40MB L2):
+    // the L40S-era thresholds (32/8/2) assumed the mid slab should stay L2-resident, but at
+    // the shapes where the choice matters the mid slab exceeds L2 anyway and launch/wave
+    // amortization dominates -- SB=32 (whole-batch slab) measured fastest at every dmax
+    // bucket for BOTH passes, up to +40% vs the old picks at K>=63, d>=64 (the only
+    // counterexamples are ~3.5% cells: fwd K9/d64 prefers 8, back K127/d32 prefers 16).
     const int dmax = sp[rank - 1] > sp[rank - 2] ? sp[rank - 1] : sp[rank - 2];
-    const int SBsel = (dmax <= 32) ? 32 : (dmax <= 64) ? 8
-                                                       : 2;
+    (void)dmax;
+    const int SBsel = 32;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     dispatch_fused_wh(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, SBsel);
     return out;
 }
+#endif // DW1D_DTYPES_F32
 
+#if DW1D_DTYPES_F32
 std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> dw_1d_fused_back_cuda(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
@@ -402,16 +415,19 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     STD_TORCH_CHECK(grad_contig.size(rank) == Wout, "Expected grad's W extent to be ", Wout, " (W=", sp[rank - 1], ", stride_w=", stride_w, "), but got ", grad_contig.size(rank));
     STD_TORCH_CHECK(grad_contig.size(rank - 1) == Hout, "Expected grad's H extent to be ", Hout, " (H=", sp[rank - 2], ", stride_h=", stride_h, "), but got ", grad_contig.size(rank - 1));
 
+    // Slab size (see the forward twin's comment): SB=32 everywhere, re-measured on A100.
     const int dmax = sp[rank - 1] > sp[rank - 2] ? sp[rank - 1] : sp[rank - 2];
-    const int SB = (dmax <= 32) ? 32 : (dmax <= 64) ? 8
-                                                    : 2;
+    (void)dmax;
+    const int SB = 32;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     dispatch_fused_wh_back(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, SB);
     return std::make_tuple(dX, dW_w, dW_h);
 }
+#endif // DW1D_DTYPES_F32
 
+#if DW1D_DTYPES_F32
 std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
@@ -477,6 +493,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda(
     dispatch_back_f32(C, sp, rank, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis, true, (int)stride);
     return std::make_tuple(dX, dW);
 }
+#endif // DW1D_DTYPES_F32
 
 // ---- transposed / upsampling 1D depthwise ----------------------------------------------
 // The dX backward gather IS the strided transposed conv (every (opos,kx) maps to exactly one
@@ -490,6 +507,7 @@ static inline int dw1d_transposed_out(int Din, int stride, int output_padding)
     return (Din - 1) * stride + 1 + output_padding;
 }
 
+#if DW1D_DTYPES_F32
 torch::stable::Tensor dw_1d_transposed_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
@@ -557,10 +575,12 @@ torch::stable::Tensor dw_1d_transposed_cuda(
     dispatch_dX_f32_mt(C, sp_out, rank, K, w_ptr, x_ptr, out_ptr, N, stream, dw_axis, (int)stride);
     return out;
 }
+#endif // DW1D_DTYPES_F32
 
 // Backward of the transposed op: grad_x is the PLAIN forward conv of grad (the transposed
 // conv's adjoint), and grad_w reuses the dW reduction with x := grad (D-space) and
 // v := the transposed op's input (Dout-space).
+#if DW1D_DTYPES_F32
 std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_cuda(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
@@ -630,6 +650,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_c
     dispatch_dW_f32_r_mt(C, sp, rank, K, grad_ptr, x_ptr, dW_ptr, N, stream, dw_axis, (int)stride);
     return std::make_tuple(dX, dW);
 }
+#endif // DW1D_DTYPES_F32
 
 template <typename E>
 torch::stable::Tensor dw_1d_cuda_h2(
@@ -1050,56 +1071,72 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
 
 STABLE_TORCH_LIBRARY(flash_depthwise, m)
 {
+#if DW1D_DTYPES_F32
     m.def("dw_1d(Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> Tensor");
     m.def("dw_1d_causal(Tensor x, Tensor w) -> Tensor");
     m.def("dw_1d_causal_back(Tensor grad, Tensor x, Tensor w) -> (Tensor, Tensor)");
+#endif
+#if DW1D_DTYPES_FP16
     m.def("dw_1d_causal_half(Tensor x, Tensor w) -> Tensor");
     m.def("dw_1d_causal_back_half(Tensor grad, Tensor x, Tensor w) -> (Tensor, Tensor)");
-    m.def("dw_1d_causal_bf16(Tensor x, Tensor w) -> Tensor");
-    m.def("dw_1d_causal_back_bf16(Tensor grad, Tensor x, Tensor w) -> (Tensor, Tensor)");
     m.def("dw_1d_half_pipe(Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> Tensor");
-    m.def("dw_1d_fused(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> Tensor");
     m.def("dw_1d_fused_half(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> Tensor");
-    m.def("dw_1d_fused_back(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> (Tensor, Tensor, Tensor)");
     m.def("dw_1d_fused_back_half(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> (Tensor, Tensor, Tensor)");
-    m.def("dw_1d_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
     m.def("dw_1d_back_half(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
-    m.def("dw_1d_transposed(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
-    m.def("dw_1d_transposed_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
     m.def("dw_1d_transposed_half(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
     m.def("dw_1d_transposed_back_half(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
+#endif
+#if DW1D_DTYPES_F32
+    m.def("dw_1d_fused(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> Tensor");
+    m.def("dw_1d_fused_back(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> (Tensor, Tensor, Tensor)");
+    m.def("dw_1d_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
+    m.def("dw_1d_transposed(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
+    m.def("dw_1d_transposed_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
+#endif
+#if DW1D_DTYPES_BF16
+    m.def("dw_1d_causal_bf16(Tensor x, Tensor w) -> Tensor");
+    m.def("dw_1d_causal_back_bf16(Tensor grad, Tensor x, Tensor w) -> (Tensor, Tensor)");
     m.def("dw_1d_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> Tensor");
     m.def("dw_1d_fused_bf16(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> Tensor");
     m.def("dw_1d_fused_back_bf16(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> (Tensor, Tensor, Tensor)");
     m.def("dw_1d_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
     m.def("dw_1d_transposed_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
     m.def("dw_1d_transposed_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
+#endif
 }
 
 STABLE_TORCH_LIBRARY_IMPL(flash_depthwise, CUDA, m)
 {
+#if DW1D_DTYPES_F32
     m.impl("dw_1d", TORCH_BOX(&dw_1d_cuda));
     m.impl("dw_1d_causal", TORCH_BOX(&dw_1d_causal_cuda));
     m.impl("dw_1d_causal_back", TORCH_BOX(&dw_1d_causal_back_cuda));
+#endif
+#if DW1D_DTYPES_FP16
     m.impl("dw_1d_causal_half", TORCH_BOX(&dw_1d_causal_cuda_h2<half>));
     m.impl("dw_1d_causal_back_half", TORCH_BOX(&dw_1d_causal_back_cuda_h2<half>));
-    m.impl("dw_1d_causal_bf16", TORCH_BOX(&dw_1d_causal_cuda_h2<__nv_bfloat16>));
-    m.impl("dw_1d_causal_back_bf16", TORCH_BOX(&dw_1d_causal_back_cuda_h2<__nv_bfloat16>));
     m.impl("dw_1d_half_pipe", TORCH_BOX(&dw_1d_cuda_h2<half>));
-    m.impl("dw_1d_fused", TORCH_BOX(&dw_1d_fused_cuda));
     m.impl("dw_1d_fused_half", TORCH_BOX(&dw_1d_fused_h2_cuda<half>));
-    m.impl("dw_1d_fused_back", TORCH_BOX(&dw_1d_fused_back_cuda));
     m.impl("dw_1d_fused_back_half", TORCH_BOX(&dw_1d_fused_back_h2_cuda<half>));
-    m.impl("dw_1d_back", TORCH_BOX(&dw_1d_back_cuda));
     m.impl("dw_1d_back_half", TORCH_BOX(&dw_1d_back_cuda_h2<half>));
-    m.impl("dw_1d_transposed", TORCH_BOX(&dw_1d_transposed_cuda));
-    m.impl("dw_1d_transposed_back", TORCH_BOX(&dw_1d_transposed_back_cuda));
     m.impl("dw_1d_transposed_half", TORCH_BOX(&dw_1d_transposed_h2_cuda<half>));
     m.impl("dw_1d_transposed_back_half", TORCH_BOX(&dw_1d_transposed_back_h2_cuda<half>));
+#endif
+#if DW1D_DTYPES_F32
+    m.impl("dw_1d_fused", TORCH_BOX(&dw_1d_fused_cuda));
+    m.impl("dw_1d_fused_back", TORCH_BOX(&dw_1d_fused_back_cuda));
+    m.impl("dw_1d_back", TORCH_BOX(&dw_1d_back_cuda));
+    m.impl("dw_1d_transposed", TORCH_BOX(&dw_1d_transposed_cuda));
+    m.impl("dw_1d_transposed_back", TORCH_BOX(&dw_1d_transposed_back_cuda));
+#endif
+#if DW1D_DTYPES_BF16
+    m.impl("dw_1d_causal_bf16", TORCH_BOX(&dw_1d_causal_cuda_h2<__nv_bfloat16>));
+    m.impl("dw_1d_causal_back_bf16", TORCH_BOX(&dw_1d_causal_back_cuda_h2<__nv_bfloat16>));
     m.impl("dw_1d_bf16", TORCH_BOX(&dw_1d_cuda_h2<__nv_bfloat16>));
     m.impl("dw_1d_fused_bf16", TORCH_BOX(&dw_1d_fused_h2_cuda<__nv_bfloat16>));
     m.impl("dw_1d_fused_back_bf16", TORCH_BOX(&dw_1d_fused_back_h2_cuda<__nv_bfloat16>));
     m.impl("dw_1d_back_bf16", TORCH_BOX(&dw_1d_back_cuda_h2<__nv_bfloat16>));
     m.impl("dw_1d_transposed_bf16", TORCH_BOX(&dw_1d_transposed_h2_cuda<__nv_bfloat16>));
     m.impl("dw_1d_transposed_back_bf16", TORCH_BOX(&dw_1d_transposed_back_h2_cuda<__nv_bfloat16>));
+#endif
 }
