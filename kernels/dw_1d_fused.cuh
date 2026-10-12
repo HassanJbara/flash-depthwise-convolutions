@@ -833,10 +833,15 @@ static inline void dw1d_fused_back_slab_activated(int c, const int *spatial, int
 #if DW1D_DTYPES_F32
 static inline void dispatch_fused_wh(int c, const int *spatial, int rank, int k, int sw, int sh,
                                      const float *x, const float *w_w, const float *w_h, float *out,
-                                     int N, cudaStream_t stream = 0, int SBsel = 2)
+                                     int N, cudaStream_t stream = 0, int SBsel = 2,
+                                     Dw1dActivation activation = Dw1dActivation::None, float *preactivation = nullptr)
 {
     auto pass = [&](const int *s2, Dw1dAxis ax, int st, int nb, const float *src, const float *wts, float *dst)
-    { dispatch_smem_f32_mt(c, s2, 2, k, src, wts, dst, nb, stream, ax, st); };
+    {
+        const auto mode = ax == Dw1dAxis::H ? activation : Dw1dActivation::None;
+        float *saved = ax == Dw1dAxis::H && preactivation ? preactivation + (dst - out) : nullptr;
+        dispatch_smem_f32_mt(c, s2, 2, k, src, wts, dst, nb, stream, ax, st, mode, saved);
+    };
     if (SBsel >= 32)
         dw1d_fused_slab<32>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
     else if (SBsel >= 8)
@@ -873,7 +878,8 @@ static inline void dispatch_fused_wh(int c, const int *spatial, int rank, int k,
 static inline void dispatch_fused_wh_back(int c, const int *spatial, int rank, int k, int sw, int sh,
                                           const float *x, const float *w_w, const float *w_h,
                                           const float *dout, float *dx, float *dw_w, float *dw_h,
-                                          int N, cudaStream_t stream = 0, int SB = 2)
+                                          int N, cudaStream_t stream = 0, int SB = 2,
+                                          Dw1dActivation activation = Dw1dActivation::None, const float *preactivation = nullptr)
 {
     const Dw1dFusedPlanes p = dw1d_fused_planes(c, spatial, rank, sw, sh, N);
     const int spIn[2] = {p.H, p.W};
@@ -890,7 +896,8 @@ static inline void dispatch_fused_wh_back(int c, const int *spatial, int rank, i
         const float *douts = dout + (size_t)s * p.out;
         float *dxs = dx + (size_t)s * p.in;
         dispatch_smem_f32_mt(c, spIn, 2, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, sw);
-        dispatch_back_f32(c, spMid, 2, k, mid, w_h, dmid, dw_h, douts, nb, stream, Dw1dAxis::H, false, sh);
+        const float *saved = preactivation ? preactivation + (size_t)s * p.out : nullptr;
+        dispatch_back_f32(c, spMid, 2, k, mid, w_h, dmid, dw_h, douts, nb, stream, Dw1dAxis::H, false, sh, activation, saved);
         dispatch_back_f32(c, spIn, 2, k, xs, w_w, dxs, dw_w, dmid, nb, stream, Dw1dAxis::W, false, sw);
     }
     cudaFreeAsync(mid, stream);
@@ -903,7 +910,8 @@ template <typename E>
 static inline void dispatch_fused_wh_back_h2(int c, const int *spatial, int rank, int k, int sw, int sh,
                                              const E *x, const E *w_w, const E *w_h,
                                              const E *dout, E *dx, E *dw_w, E *dw_h,
-                                             int N, cudaStream_t stream = 0, int SB = 4)
+                                             int N, cudaStream_t stream = 0, int SB = 4,
+                                             Dw1dActivation activation = Dw1dActivation::None, const E *preactivation = nullptr)
 {
     const Dw1dFusedPlanes p = dw1d_fused_planes(c, spatial, rank, sw, sh, N);
     const int spIn[2] = {p.H, p.W};
@@ -923,7 +931,8 @@ static inline void dispatch_fused_wh_back_h2(int c, const int *spatial, int rank
         const E *douts = dout + (size_t)s * p.out;
         E *dxs = dx + (size_t)s * p.in;
         dispatch_smem_pipe_h2_mt(c, spIn, 2, k, xs, w_w, mid, nb, stream, Dw1dAxis::W, sw);
-        dispatch_back_h2_accum(c, spMid, 2, k, mid, w_h, dmid, dWf_h, douts, nb, stream, Dw1dAxis::H, sh);
+        const E *saved = preactivation ? preactivation + (size_t)s * p.out : nullptr;
+        dispatch_back_h2_accum(c, spMid, 2, k, mid, w_h, dmid, dWf_h, douts, nb, stream, Dw1dAxis::H, sh, activation, saved);
         dispatch_back_h2_accum(c, spIn, 2, k, xs, w_w, dxs, dWf_w, dmid, nb, stream, Dw1dAxis::W, sw);
     }
     const long long n = (long long)k * c;
@@ -951,10 +960,15 @@ static inline void dispatch_fused_wh_back_h2(int c, const int *spatial, int rank
 template <typename E>
 static inline void dispatch_fused_wh_h2(int c, const int *spatial, int rank, int k, int sw, int sh,
                                         const E *x, const E *w_w, const E *w_h, E *out,
-                                        int N, cudaStream_t stream = 0, int SBsel = 4)
+                                        int N, cudaStream_t stream = 0, int SBsel = 4,
+                                        Dw1dActivation activation = Dw1dActivation::None, E *preactivation = nullptr)
 {
     auto pass = [&](const int *s2, Dw1dAxis ax, int st, int nb, const E *src, const E *wts, E *dst)
-    { dispatch_smem_pipe_h2_mt(c, s2, 2, k, src, wts, dst, nb, stream, ax, st); };
+    {
+        const auto mode = ax == Dw1dAxis::H ? activation : Dw1dActivation::None;
+        E *saved = ax == Dw1dAxis::H && preactivation ? preactivation + (dst - out) : nullptr;
+        dispatch_smem_pipe_h2_mt(c, s2, 2, k, src, wts, dst, nb, stream, ax, st, mode, saved);
+    };
     if (SBsel >= 32)
         dw1d_fused_slab<32>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
     else if (SBsel >= 16)

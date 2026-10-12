@@ -42,7 +42,9 @@ class BuildConfig:
 
     def __post_init__(self):
         if self.k_min < 2 or self.k_max < self.k_min:
-            raise ValueError("K range must start at 2 or greater and have k_max >= k_min")
+            raise ValueError(
+                "K range must start at 2 or greater and have k_max >= k_min"
+            )
         if self.k_bucket_size < 1:
             raise ValueError("k_bucket_size must be positive")
         if not self.k_buckets:
@@ -289,7 +291,9 @@ def _parse_dtypes(raw: str) -> list[str]:
     for tok in raw.replace(",", " ").split():
         t = _DTYPE_ALIASES.get(tok, tok)
         if t not in ("f32", "fp16", "bf16"):
-            raise ValueError(f"DW1D_DTYPES: unknown dtype {tok!r} (want subset of f32 fp16 bf16)")
+            raise ValueError(
+                f"DW1D_DTYPES: unknown dtype {tok!r} (want subset of f32 fp16 bf16)"
+            )
         if t not in dtypes:
             dtypes.append(t)
     return dtypes
@@ -299,13 +303,17 @@ def _parse_activations(raw: str) -> list[str]:
     activations = ["none"]
     for activation in raw.replace(",", " ").split():
         if activation not in ("none", "relu", "silu"):
-            raise ValueError(f"DW1D_ACTIVATIONS: unknown activation {activation!r} (want none relu silu)")
+            raise ValueError(
+                f"DW1D_ACTIVATIONS: unknown activation {activation!r} (want none relu silu)"
+            )
         if activation not in activations:
             activations.append(activation)
     return activations
 
 
-def _activation_families(families: list[Family], activations: list[str]) -> list[Family]:
+def _activation_families(
+    families: list[Family], activations: list[str]
+) -> list[Family]:
     expanded = list(families)
     for activation in activations:
         if activation == "none":
@@ -320,20 +328,22 @@ def _activation_families(families: list[Family], activations: list[str]) -> list
             if dtype in ("h2", "bf16"):
                 extra.append("half" if dtype == "h2" else "__nv_bfloat16")
             extra.append(f"Dw1dActivation::{activation.capitalize()}")
-            expanded.append(replace(
-                fam,
-                key=f"{prefix}_{activation}_{dtype}",
-                file_prefix=f"{fam.file_prefix}_{activation}",
-                func_prefix=f"{fam.func_prefix}_{activation}",
-                mt_name=f"{fam.mt_name.removesuffix('_mt')}_{activation}_mt",
-                cwalk_extra=extra,
-                activation=activation,
-            ))
+            expanded.append(
+                replace(
+                    fam,
+                    key=f"{prefix}_{activation}_{dtype}",
+                    file_prefix=f"{fam.file_prefix}_{activation}",
+                    func_prefix=f"{fam.func_prefix}_{activation}",
+                    mt_name=f"{fam.mt_name.removesuffix('_mt')}_{activation}_mt",
+                    cwalk_extra=extra,
+                    activation=activation,
+                )
+            )
     return expanded
 
 
-def state_decl(fam: Family, default: bool = False) -> str:
-    if fam.activation == "none":
+def state_decl(fam: Family, default: bool = False, runtime: bool = False) -> str:
+    if fam.activation == "none" and not runtime:
         return ""
     element = fam.params[0][0].removeprefix("const ").strip().removesuffix("*").strip()
     qualifier = "const " if fam.key.startswith("back_") else ""
@@ -342,6 +352,7 @@ def state_decl(fam: Family, default: bool = False) -> str:
 
 def state_arg(fam: Family) -> str:
     return ", preactivation" if fam.activation != "none" else ""
+
 
 FWD_KEYS = {
     "fwd_f32",
@@ -375,7 +386,9 @@ def write_if_changed(path: pathlib.Path, content: str) -> None:
 
 
 def gen_config_header(
-    config: BuildConfig, dtypes: list[str], out_name: str = "dw_1d_config.gen.cuh",
+    config: BuildConfig,
+    dtypes: list[str],
+    out_name: str = "dw_1d_config.gen.cuh",
     activations: list[str] | None = None,
 ) -> pathlib.Path:
     content = (
@@ -398,7 +411,9 @@ def gen_config_header(
     return path
 
 
-def gen_slice_files(config: BuildConfig, families: list[Family] | None = None) -> list[pathlib.Path]:
+def gen_slice_files(
+    config: BuildConfig, families: list[Family] | None = None
+) -> list[pathlib.Path]:
     written = []
     for fam in FAMILIES if families is None else families:
         for s in config.s_values:
@@ -449,14 +464,49 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
         lines.append("\n")
 
     for fam in families:
+        if fam.activation != "none":
+            lines.append(
+                f"static inline void {fam.mt_name}(int c, const int *spatial, int rank, int k, "
+                f"{param_decl_list(fam)}, int N, cudaStream_t stream, Dw1dAxis axis, int s{state_decl(fam)});\n"
+            )
+    lines.append("\n")
+
+    for fam in families:
         arg_decls = (
             f"int c, const int *spatial, int rank, int k, {param_decl_list(fam)}, int N"
         )
+        runtime_args = (
+            ", Dw1dActivation activation = Dw1dActivation::None"
+            + state_decl(fam, default=True, runtime=True)
+            if fam.activation == "none"
+            else state_decl(fam, default=True)
+        )
         lines.append(
             f"static inline void {fam.mt_name}({arg_decls}, cudaStream_t stream = 0,\n"
-            f"                                {' ' * (len(fam.mt_name) - 8)}Dw1dAxis axis = Dw1dAxis::W, int s = 1{state_decl(fam, default=True)})\n"
+            f"                                {' ' * (len(fam.mt_name) - 8)}Dw1dAxis axis = Dw1dAxis::W, int s = 1{runtime_args})\n"
             "{\n"
         )
+        if fam.activation == "none":
+            lines.append("    switch (activation)\n    {\n")
+            lines.append("    case Dw1dActivation::None: break;\n")
+            for selected in families:
+                if (
+                    selected.activation != "none"
+                    and selected.params == fam.params
+                    and selected.mt_name
+                    == fam.mt_name.removesuffix("_mt")
+                    + "_"
+                    + selected.activation
+                    + "_mt"
+                ):
+                    lines.append(
+                        f"    case Dw1dActivation::{selected.activation.capitalize()}:\n"
+                        f"        return {selected.mt_name}(c, spatial, rank, k, {param_name_list(fam)}, N, stream, axis, s, preactivation);\n"
+                    )
+            lines.append(
+                '    default: throw std::invalid_argument("activation not included in this build");\n'
+                "    }\n"
+            )
         if fam.activation != "none" and fam.key.startswith("back_"):
             lines.append(
                 "    if (!preactivation)\n"
@@ -507,7 +557,10 @@ def parse_args() -> argparse.Namespace:
         help="Maximum K",
     )
     parser.add_argument(
-        "--k-bucket-size", "--k_bucket_size", type=int, default=8,
+        "--k-bucket-size",
+        "--k_bucket_size",
+        type=int,
+        default=8,
         help="Maximum number of K values per translation unit",
     )
     parser.add_argument(
@@ -543,7 +596,9 @@ def parse_args() -> argparse.Namespace:
         help="Subset of: f32 fp16 bf16 (default all). Also via the DW1D_DTYPES env var.",
     )
     parser.add_argument(
-        "--activations", nargs="+", default=None,
+        "--activations",
+        nargs="+",
+        default=None,
         help="Additional activation slices: relu silu (default none). None is always included. Also via DW1D_ACTIVATIONS.",
     )
     return parser.parse_args()

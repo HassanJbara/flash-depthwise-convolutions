@@ -33,19 +33,20 @@
 static inline void dispatch_back_f32(int c, const int *spatial, int rank, int k, const float *x,
                                      const float *w, float *dX, float *dW, const float *v, int N,
                                      cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W,
-                                     bool zero = true, int s = 1)
+                                     bool zero = true, int s = 1,
+                                     Dw1dActivation activation = Dw1dActivation::None, const float *preactivation = nullptr)
 {
     if (zero)
         cudaMemsetAsync(dW, 0, (size_t)k * c * sizeof(float), stream);
 
     if (k <= DW1D_BACK_FUSED_KHI)
     {
-        dispatch_fused_back_f32_mt(c, spatial, rank, k, x, w, v, dW, dX, N, stream, axis, s);
+        dispatch_fused_back_f32_mt(c, spatial, rank, k, x, w, v, dW, dX, N, stream, axis, s, activation, preactivation);
     }
     else
     {
-        dispatch_dX_f32_mt(c, spatial, rank, k, w, v, dX, N, stream, axis, s);
-        dispatch_dW_f32_r_mt(c, spatial, rank, k, x, v, dW, N, stream, axis, s);
+        dispatch_dX_f32_mt(c, spatial, rank, k, w, v, dX, N, stream, axis, s, activation, preactivation);
+        dispatch_dW_f32_r_mt(c, spatial, rank, k, x, v, dW, N, stream, axis, s, activation, preactivation);
     }
 }
 #endif // DW1D_DTYPES_F32

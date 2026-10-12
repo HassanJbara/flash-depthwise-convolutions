@@ -14,7 +14,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from flash_depthwise.modules import DepthwiseConv1d, SeparableDepthwiseConv3d
+from flash_depthwise.modules import DepthwiseConv1d, SeparableDepthwiseConv
 from flash_depthwise.ops import (
     dw_1d,
     dw_1d_bf16,
@@ -150,6 +150,121 @@ def check_even_result(got, expected, tensors, references):
             rtol=max(1e-3, tolerance),
             atol=max(1e-3, tolerance),
         )
+
+
+def activation_reference(value, dtype, activation):
+    value = value.to(dtype)
+    if activation == "relu":
+        value = F.relu(value)
+    elif activation == "silu":
+        value = F.silu(value)
+    return value.float()
+
+
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+@pytest.mark.parametrize(
+    "activation", [None, "relu", "silu"], ids=["none", "relu", "silu"]
+)
+@pytest.mark.parametrize("channels", [3, 32], ids=["c3", "c32"])
+@pytest.mark.parametrize(
+    "kind,spatial,axis",
+    [
+        ("single", (1, 7), 0),
+        ("single", (3, 7), 1),
+        ("single", (2, 3, 7), 2),
+        ("causal", (7,), 0),
+        ("fused", (3, 7), 0),
+        ("fused", (2, 3, 7), 0),
+    ],
+)
+def test_activation_forward_backward(dtype, activation, channels, kind, spatial, axis):
+    torch.manual_seed(42)
+    batch = 17 if kind == "fused" and len(spatial) == 3 else 1
+    x = (
+        torch.randn(batch, *spatial, channels, device=DEV, dtype=dtype) * 0.25
+    ).requires_grad_()
+    weight = (torch.randn(4, channels, device=DEV, dtype=dtype) * 0.25).requires_grad_()
+    ref_x = x.detach().float().requires_grad_()
+    ref_weight = weight.detach().float().requires_grad_()
+    tensors, references = [x, weight], [ref_x, ref_weight]
+    if kind == "causal":
+        got = dw_1d_causal(x, weight, activation=activation)
+        expected = ref_dw1d_causal(ref_x, ref_weight)
+    elif kind == "fused":
+        weight_h = torch.randn_like(weight, requires_grad=True)
+        ref_h = weight_h.detach().float().requires_grad_()
+        tensors.append(weight_h)
+        references.append(ref_h)
+        got = dw_1d_fused(x, weight, weight_h, len(spatial) == 3, activation=activation)
+        mid = ref_dw1d(ref_x, ref_weight, 0, 1).to(dtype).float()
+        expected = ref_dw1d(mid, ref_h, 1, 1)
+    else:
+        got = dw_1d(x, weight, axis, len(spatial) == 3, activation=activation)
+        expected = ref_dw1d(ref_x, ref_weight, axis, 1)
+    check_even_result(
+        got, activation_reference(expected, dtype, activation), tensors, references
+    )
+
+
+@pytest.mark.parametrize("activation", [0, 1, 2])
+def test_activation_saved_state(activation):
+    x = torch.randn(1, 3, 7, 3, device=DEV, requires_grad=True)
+    weight = torch.randn(4, 3, device=DEV, requires_grad=True)
+    output, state = torch.ops.flash_depthwise.dw_1d(
+        x, weight, 0, False, 1, activation, True
+    )
+    assert (state is None) == (activation == 0)
+    if state is not None:
+        assert not state.requires_grad
+        torch.testing.assert_close(state, ref_dw1d(x.detach(), weight.detach(), 0, 1))
+    output.sum().backward()
+    with torch.no_grad():
+        _, state = torch.ops.flash_depthwise.dw_1d(
+            x, weight, 0, False, 1, activation, False
+        )
+        assert state is None
+
+
+@pytest.mark.parametrize("activation", ["relu", "silu"])
+def test_activation_compile(activation):
+    x = torch.randn(1, 3, 7, 3, device=DEV, requires_grad=True)
+    weight = torch.randn(4, 3, device=DEV, requires_grad=True)
+    function = lambda input, taps: dw_1d(input, taps, activation=activation)
+    expected = function(x, weight)
+    expected_grad = torch.autograd.grad(expected.sum(), (x, weight))
+    compiled = torch.compile(function, backend="aot_eager", fullgraph=True)
+    got = compiled(x, weight)
+    gradients = torch.autograd.grad(got.sum(), (x, weight))
+    torch.testing.assert_close(got, expected)
+    for got_grad, expected_grad in zip(gradients, expected_grad):
+        torch.testing.assert_close(got_grad, expected_grad)
+
+
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+@pytest.mark.parametrize("spatial_dims", [2, 3])
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_activation_separable_module(dtype, spatial_dims, checkpoint):
+    normal = SeparableDepthwiseConv(
+        3, 4, activation="silu", checkpoint=checkpoint, spatial_dims=spatial_dims
+    ).to(device=DEV, dtype=dtype)
+    fused = SeparableDepthwiseConv(
+        3,
+        4,
+        fused=True,
+        activation="silu",
+        checkpoint=checkpoint,
+        spatial_dims=spatial_dims,
+    ).to(device=DEV, dtype=dtype)
+    fused.load_state_dict(normal.state_dict())
+    spatial = (3, 7) if spatial_dims == 2 else (2, 3, 7)
+    volume = torch.randn(1, 3, *spatial, device=DEV, dtype=dtype, requires_grad=True)
+    expected = normal(volume)
+    got = fused(volume)
+    torch.testing.assert_close(got, expected)
+    expected_grad = torch.autograd.grad(expected.sum(), (volume, *normal.parameters()))
+    got_grad = torch.autograd.grad(got.sum(), (volume, *fused.parameters()))
+    for actual, reference in zip(got_grad, expected_grad):
+        torch.testing.assert_close(actual, reference)
 
 
 @pytest.mark.parametrize("k", [2, 3, 4], ids=["k2", "k3", "k4"])
@@ -561,10 +676,10 @@ def test_fused_shape(sw, sh):
     ids=["fp32", "fp16", "bf16"],
 )
 def test_separable_3d_fused_matches_unfused(dtype):
-    fused = SeparableDepthwiseConv3d(32, 5, fused=True, stride=2).to(
+    fused = SeparableDepthwiseConv(32, 5, fused=True, stride=2, spatial_dims=3).to(
         device=DEV, dtype=dtype
     )
-    unfused = SeparableDepthwiseConv3d(32, 5, fused=False, stride=2).to(
+    unfused = SeparableDepthwiseConv(32, 5, fused=False, stride=2, spatial_dims=3).to(
         device=DEV, dtype=dtype
     )
     unfused.load_state_dict(fused.state_dict())

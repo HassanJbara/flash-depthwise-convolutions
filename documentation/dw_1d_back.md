@@ -39,7 +39,9 @@ activation does not introduce a new zeroing or allocation step.
 Use the focused probe described in `dw_1d.md`; family 3 directly checks separate
 kernels even when the configured runtime crossover routes all K to combined
 backward. Generated `_relu_mt` / `_silu_mt` routers are available when selected by
-`DW1D_ACTIVATIONS`; public autograd integration still selects `None`.
+`DW1D_ACTIVATIONS`. Ordinary `_mt` routers perform runtime activation selection,
+and the existing PyTorch backward operators receive saved preactivation from
+registered autograd. `None` continues to use the original gradient path.
 
 The fp32 and fp16/bf16 standalone backward and transposed operations support C=3 in addition to
 the 32-step channel walk. Small K uses a fused dX+dW kernel; large K uses separate dX and dW

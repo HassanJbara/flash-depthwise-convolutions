@@ -29,9 +29,35 @@ state-saving FP16 runs could be about 2% slower. This did not justify changing t
 precision contract, so forward rounding and compact saved/shared buffers remain.
 These are narrow probe results, not a general performance claim.
 
-Generated activation slices and routers are opt-in. Extension operators, Python
-functions, and modules still select `None`; activated public API integration is
-deferred. Transposed activation is not included.
+Generated activation slices and routers are opt-in. The public functions accept
+`activation=None`, `"relu"`, or `"silu"` in all three precisions; runtime activation
+selection belongs to the generated dispatchers, not the extension. Transposed
+activation is not included.
+
+### PyTorch API
+
+`dw_1d`, `dw_1d_causal`, and `dw_1d_fused` dispatch by input dtype. The fused W->H
+function applies activation only after H. `DepthwiseConv1d` accepts the same
+activation option. `SeparableDepthwiseConv(..., spatial_dims=2 or 3)` takes NCHW
+or NCDHW input and applies activation only after its final axis (H or Z), with
+identical semantics for fused/unfused and checkpointed execution. There are no
+dimension-specific module classes.
+
+```python
+from flash_depthwise.modules import SeparableDepthwiseConv
+
+conv = SeparableDepthwiseConv(32, 4, spatial_dims=2, fused=True, activation="silu")
+```
+
+The existing raw `torch.ops` forward operators return `(output, preactivation)`;
+public Python functions return only output. Preactivation is optional and is saved
+only for activated training. No activation or inference returns `None`, without
+an auxiliary tensor allocation. Autograd passes saved state to the existing
+backward operators, and fake registrations support `torch.compile`. Weight-gradient
+buffer allocation and dtype conversion remain in the existing dispatch paths.
+
+Build with `DW1D_ACTIVATIONS="relu silu"` to enable both modes. Narrow probe builds
+support only their selected K/channel/stride range and are not performance-tuned.
 
 ### Activation slice generation
 
@@ -52,13 +78,15 @@ build filter to generation. `make slices ACTIVATIONS="relu silu"` selects it thr
 Make. Regeneration replaces the generated source set, so restore the normal build
 configuration before compiling workloads outside a narrow probe.
 
-Activated router names insert `_relu` or `_silu` before `_mt`, for example
+Specialized router names insert `_relu` or `_silu` before `_mt`, for example
 `dispatch_smem_f32_relu_mt` and `dispatch_dX_h2_causal_silu_mt`. Their final argument
 is `preactivation`: mutable and optional in forward, const and required in backward.
 Activated backward routers reject null saved state before launching kernels. The
-original router signatures and no-activation slice sources are unchanged.
+no-activation slice sources are unchanged. The ordinary `_mt` routers now accept
+defaulted runtime `Dw1dActivation` and saved-state arguments, and select the
+specialized routes before the K/stride walk. Disabled modes are rejected there.
 `DW1D_ACTIVATIONS_RELU` / `DW1D_ACTIVATIONS_SILU` in the generated configuration
-header identify the enabled families for subsequent extension integration.
+header identify the enabled families.
 
 Generator tests stay CPU-only by default. Three opt-in end-to-end router probes
 compile only K=4, C<=32, one stride, and one tile in isolated temporary trees:

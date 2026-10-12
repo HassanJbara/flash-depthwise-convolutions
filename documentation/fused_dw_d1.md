@@ -15,8 +15,9 @@ Kernel-level `dw1d_fused_slab_activated<SB, Activation>` and
 `dw1d_fused_back_slab_activated<SB, Activation>` accept caller-provided launch
 callbacks, allowing pinned header-only callers without activated slice generation.
 Activation is applied only after the final H pass: W's intermediate remains an
-ordinary convolution output. Existing deployed slab dispatchers remain unchanged
-and select no activation.
+ordinary convolution output. Existing deployed slab dispatchers preserve their
+allocation/reduction strategy and accept runtime activation through single-axis
+routers.
 
 For activated training, save H's pre-activation in a full-output buffer, not the
 reused slab scratch. Forward offsets saved state by each slab's output-plane
@@ -30,7 +31,10 @@ The low-precision rounding contract is the same as the standalone kernels.
 Add `-DPROBE_SLAB` to the standalone activation probe to check final-only forward,
 saved state, inference, dX, and both weight gradients. `PROBE_S` and `PROBE_SH`
 select W/H strides; `PROBE_T>1` tests folded 3D planes. The probe includes a short
-final slab and rectangular extents. Python/extension integration is deferred.
+final slab and rectangular extents. The existing deployed slab dispatchers also
+accept runtime activation and preactivation arguments, routing only H through an
+activated single-axis pass. `dw_1d_fused(..., activation="relu" or "silu")` exposes
+this final-only activation in PyTorch with saved-state autograd.
 
 > **Recorded on an L4 (300 GB/s, 48 MB L2); the current box is an L40S (864 GB/s, 96 MB L2).**
 > The SB tuning below is a direct function of L2 size and is therefore stale — SB=16 (64 MB) no

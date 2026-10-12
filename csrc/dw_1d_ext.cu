@@ -17,6 +17,12 @@
 template <typename E>
 struct Dw1dTorchType;
 template <>
+struct Dw1dTorchType<float>
+{
+    static constexpr auto kType = torch::headeronly::ScalarType::Float;
+    using C10 = float;
+};
+template <>
 struct Dw1dTorchType<half>
 {
     static constexpr auto kType = torch::headeronly::ScalarType::Half;
@@ -41,6 +47,27 @@ static inline E *dw1d_mptr(torch::stable::Tensor &t)
     return reinterpret_cast<E *>(t.mutable_data_ptr<typename Dw1dTorchType<E>::C10>());
 }
 
+using Dw1dForwardResult = std::tuple<torch::stable::Tensor, std::optional<torch::stable::Tensor>>;
+
+static std::optional<torch::stable::Tensor> dw1d_save(const torch::stable::Tensor &out, int64_t activation, bool save)
+{
+    STD_TORCH_CHECK(activation >= 0 && activation <= 2, "activation must be 0 (none), 1 (relu), or 2 (silu)");
+    if (activation && save)
+        return torch::stable::empty_like(out);
+    return std::nullopt;
+}
+
+static std::optional<torch::stable::Tensor> dw1d_saved(const torch::stable::Tensor &grad,
+                                                       const std::optional<torch::stable::Tensor> &state, int64_t activation)
+{
+    STD_TORCH_CHECK(activation >= 0 && activation <= 2, "Invalid activation");
+    if (!activation)
+        return std::nullopt;
+    STD_TORCH_CHECK(state.has_value(), "Activated backward requires saved preactivation");
+    STD_TORCH_CHECK(state->sizes() == grad.sizes() && state->device() == grad.device() && state->scalar_type() == grad.scalar_type(), "Preactivation must match gradient shape, device, and dtype");
+    return torch::stable::contiguous(*state);
+}
+
 // Spatial extents in memory order (2D {H,W}, 3D {Z,H,W}) -- the layout the kernels index with.
 static inline int dw1d_spatial_of(const torch::stable::Tensor &x, bool use_3d, int *sp)
 {
@@ -54,12 +81,13 @@ static inline int dw1d_spatial_of(const torch::stable::Tensor &x, bool use_3d, i
 // template ops below are guarded per-dtype at their implicit instantiations, and all
 // guards mirror gen_slices.py's family filter so a reduced wheel links) -------------
 #if DW1D_DTYPES_F32
-torch::stable::Tensor dw_1d_cuda(
+Dw1dForwardResult dw_1d_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis = 0,
     const bool use_3d = false,
-    const int64_t stride = 1)
+    const int64_t stride = 1,
+    const int64_t activation = 0, const bool save = false)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -110,13 +138,15 @@ torch::stable::Tensor dw_1d_cuda(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_smem_f32_mt(C, sp, rank, K, x_ptr, w_ptr, out_ptr, N, stream, dw_axis, (int)stride);
-    return out;
+    auto state = dw1d_save(out, activation, save);
+    dispatch_smem_f32_mt(C, sp, rank, K, x_ptr, w_ptr, out_ptr, N, stream, dw_axis, (int)stride,
+                         static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<float>(*state) : nullptr);
+    return {out, state};
 }
 
-torch::stable::Tensor dw_1d_causal_cuda(
+Dw1dForwardResult dw_1d_causal_cuda(
     const torch::stable::Tensor &x,
-    const torch::stable::Tensor &w)
+    const torch::stable::Tensor &w, const int64_t activation = 0, const bool save = false)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -142,16 +172,18 @@ torch::stable::Tensor dw_1d_causal_cuda(
     torch::stable::Tensor out = torch::stable::empty(
         x_contig.sizes(), x_contig.scalar_type(), std::nullopt, x_contig.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+    auto state = dw1d_save(out, activation, save);
     dispatch_smem_f32_causal_mt(C, sp, 2, K, x_contig.const_data_ptr<float>(),
                                 w_contig.const_data_ptr<float>(), out.mutable_data_ptr<float>(),
-                                N, stream, Dw1dAxis::W);
-    return out;
+                                N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<float>(*state) : nullptr);
+    return {out, state};
 }
 
 std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
-    const torch::stable::Tensor &w)
+    const torch::stable::Tensor &w, const int64_t activation = 0,
+    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -181,20 +213,21 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda(
     const int sp[2] = {1, L};
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
     cudaMemsetAsync(dW.mutable_data_ptr<float>(), 0, (size_t)K * C * sizeof(float), stream);
+    auto state = dw1d_saved(grad, preactivation, activation);
     dispatch_dX_f32_causal_mt(C, sp, 2, K, w_contig.const_data_ptr<float>(),
                               grad_contig.const_data_ptr<float>(), dX.mutable_data_ptr<float>(),
-                              N, stream, Dw1dAxis::W);
+                              N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<float>(*state) : nullptr);
     dispatch_dW_f32_r_causal_mt(C, sp, 2, K, x_contig.const_data_ptr<float>(),
                                 grad_contig.const_data_ptr<float>(), dW.mutable_data_ptr<float>(),
-                                N, stream, Dw1dAxis::W);
+                                N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<float>(*state) : nullptr);
     return std::make_tuple(dX, dW);
 }
 #endif // DW1D_DTYPES_F32
 
 template <typename E>
-torch::stable::Tensor dw_1d_causal_cuda_h2(
+Dw1dForwardResult dw_1d_causal_cuda_h2(
     const torch::stable::Tensor &x,
-    const torch::stable::Tensor &w)
+    const torch::stable::Tensor &w, const int64_t activation = 0, const bool save = false)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
@@ -220,17 +253,19 @@ torch::stable::Tensor dw_1d_causal_cuda_h2(
     torch::stable::Tensor out = torch::stable::empty(
         x_contig.sizes(), x_contig.scalar_type(), std::nullopt, x_contig.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+    auto state = dw1d_save(out, activation, save);
     dispatch_smem_pipe_h2_causal_mt(C, sp, 2, K, dw1d_cptr<E>(x_contig),
                                     dw1d_cptr<E>(w_contig), dw1d_mptr<E>(out),
-                                    N, stream, Dw1dAxis::W);
-    return out;
+                                    N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<E>(*state) : nullptr);
+    return {out, state};
 }
 
 template <typename E>
 std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda_h2(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
-    const torch::stable::Tensor &w)
+    const torch::stable::Tensor &w, const int64_t activation = 0,
+    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
@@ -259,15 +294,16 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda_
     torch::stable::Tensor dW = torch::stable::empty_like(w_contig);
     const int sp[2] = {1, L};
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+    auto state = dw1d_saved(grad, preactivation, activation);
     float *dWf = nullptr;
     cudaMallocAsync(&dWf, (size_t)K * C * sizeof(float), stream);
     cudaMemsetAsync(dWf, 0, (size_t)K * C * sizeof(float), stream);
     dispatch_dX_h2_causal_mt(C, sp, 2, K, dw1d_cptr<E>(w_contig),
                              dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX),
-                             N, stream, Dw1dAxis::W);
+                             N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<E>(*state) : nullptr);
     dispatch_dW_h2_r_causal_mt(C, sp, 2, K, dw1d_cptr<E>(x_contig),
                                dw1d_cptr<E>(grad_contig), dWf,
-                               N, stream, Dw1dAxis::W);
+                               N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<E>(*state) : nullptr);
     const long long count = (long long)K * C;
     dw1d_cast_f32_to<<<(count + 255) / 256, 256, 0, stream>>>(dWf, dw1d_mptr<E>(dW), count);
     cudaFreeAsync(dWf, stream);
@@ -275,13 +311,14 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda_
 }
 
 #if DW1D_DTYPES_F32
-torch::stable::Tensor dw_1d_fused_cuda(
+Dw1dForwardResult dw_1d_fused_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w_w,
     const torch::stable::Tensor &w_h,
     const bool use_3d = false,
     const int64_t stride_w = 1,
-    const int64_t stride_h = 1)
+    const int64_t stride_h = 1,
+    const int64_t activation = 0, const bool save = false)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(w_w.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -343,8 +380,10 @@ torch::stable::Tensor dw_1d_fused_cuda(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_fused_wh(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, SBsel);
-    return out;
+    auto state = dw1d_save(out, activation, save);
+    dispatch_fused_wh(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, SBsel,
+                      static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<float>(*state) : nullptr);
+    return {out, state};
 }
 #endif // DW1D_DTYPES_F32
 
@@ -356,7 +395,8 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     const torch::stable::Tensor &w_h,
     const bool use_3d = false,
     const int64_t stride_w = 1,
-    const int64_t stride_h = 1)
+    const int64_t stride_h = 1, const int64_t activation = 0,
+    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(w_w.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -422,7 +462,9 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_fused_wh_back(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, SB);
+    auto state = dw1d_saved(grad, preactivation, activation);
+    dispatch_fused_wh_back(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, SB,
+                           static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<float>(*state) : nullptr);
     return std::make_tuple(dX, dW_w, dW_h);
 }
 #endif // DW1D_DTYPES_F32
@@ -434,7 +476,8 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda(
     const torch::stable::Tensor &w,
     const int axis,
     const bool use_3d = false,
-    const int64_t stride = 1)
+    const int64_t stride = 1, const int64_t activation = 0,
+    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -490,7 +533,9 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_back_f32(C, sp, rank, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis, true, (int)stride);
+    auto state = dw1d_saved(grad, preactivation, activation);
+    dispatch_back_f32(C, sp, rank, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis, true, (int)stride,
+                      static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<float>(*state) : nullptr);
     return std::make_tuple(dX, dW);
 }
 #endif // DW1D_DTYPES_F32
@@ -653,12 +698,13 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_c
 #endif // DW1D_DTYPES_F32
 
 template <typename E>
-torch::stable::Tensor dw_1d_cuda_h2(
+Dw1dForwardResult dw_1d_cuda_h2(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis = 0,
     const bool use_3d = false,
-    const int64_t stride = 1)
+    const int64_t stride = 1,
+    const int64_t activation = 0, const bool save = false)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
@@ -707,18 +753,21 @@ torch::stable::Tensor dw_1d_cuda_h2(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_smem_pipe_h2_mt(C, sp, rank, K, x_ptr, w_ptr, out_ptr, N, stream, dw_axis, (int)stride);
-    return out;
+    auto state = dw1d_save(out, activation, save);
+    dispatch_smem_pipe_h2_mt(C, sp, rank, K, x_ptr, w_ptr, out_ptr, N, stream, dw_axis, (int)stride,
+                             static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<E>(*state) : nullptr);
+    return {out, state};
 }
 
 template <typename E>
-torch::stable::Tensor dw_1d_fused_h2_cuda(
+Dw1dForwardResult dw_1d_fused_h2_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w_w,
     const torch::stable::Tensor &w_h,
     const bool use_3d = false,
     const int64_t stride_w = 1,
-    const int64_t stride_h = 1)
+    const int64_t stride_h = 1,
+    const int64_t activation = 0, const bool save = false)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(w_w.scalar_type() == Dw1dTorchType<E>::kType);
@@ -775,8 +824,10 @@ torch::stable::Tensor dw_1d_fused_h2_cuda(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_fused_wh_h2(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, SBsel);
-    return out;
+    auto state = dw1d_save(out, activation, save);
+    dispatch_fused_wh_h2(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, SBsel,
+                         static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<E>(*state) : nullptr);
+    return {out, state};
 }
 
 template <typename E>
@@ -787,7 +838,8 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     const torch::stable::Tensor &w_h,
     const bool use_3d = false,
     const int64_t stride_w = 1,
-    const int64_t stride_h = 1)
+    const int64_t stride_h = 1, const int64_t activation = 0,
+    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(w_w.scalar_type() == Dw1dTorchType<E>::kType);
@@ -853,7 +905,9 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_fused_wh_back_h2(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, SB);
+    auto state = dw1d_saved(grad, preactivation, activation);
+    dispatch_fused_wh_back_h2(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, SB,
+                              static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<E>(*state) : nullptr);
     return std::make_tuple(dX, dW_w, dW_h);
 }
 
@@ -864,7 +918,8 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_h2(
     const torch::stable::Tensor &w,
     const int axis,
     const bool use_3d = false,
-    const int64_t stride = 1)
+    const int64_t stride = 1, const int64_t activation = 0,
+    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
@@ -919,7 +974,9 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_h2(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
-    dispatch_back_h2_mt(C, sp, rank, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis, (int)stride);
+    auto state = dw1d_saved(grad, preactivation, activation);
+    dispatch_back_h2_mt(C, sp, rank, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis, (int)stride,
+                        static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<E>(*state) : nullptr);
     return std::make_tuple(dX, dW);
 }
 
@@ -1072,34 +1129,34 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
 STABLE_TORCH_LIBRARY(flash_depthwise, m)
 {
 #if DW1D_DTYPES_F32
-    m.def("dw_1d(Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> Tensor");
-    m.def("dw_1d_causal(Tensor x, Tensor w) -> Tensor");
-    m.def("dw_1d_causal_back(Tensor grad, Tensor x, Tensor w) -> (Tensor, Tensor)");
+    m.def("dw_1d(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
+    m.def("dw_1d_causal(Tensor x, Tensor w, int activation=0, bool save=False) -> (Tensor, Tensor?)");
+    m.def("dw_1d_causal_back(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
 #endif
 #if DW1D_DTYPES_FP16
-    m.def("dw_1d_causal_half(Tensor x, Tensor w) -> Tensor");
-    m.def("dw_1d_causal_back_half(Tensor grad, Tensor x, Tensor w) -> (Tensor, Tensor)");
-    m.def("dw_1d_half_pipe(Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> Tensor");
-    m.def("dw_1d_fused_half(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> Tensor");
-    m.def("dw_1d_fused_back_half(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> (Tensor, Tensor, Tensor)");
-    m.def("dw_1d_back_half(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
+    m.def("dw_1d_causal_half(Tensor x, Tensor w, int activation=0, bool save=False) -> (Tensor, Tensor?)");
+    m.def("dw_1d_causal_back_half(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
+    m.def("dw_1d_half_pipe(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_half(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_back_half(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor, Tensor)");
+    m.def("dw_1d_back_half(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
     m.def("dw_1d_transposed_half(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
     m.def("dw_1d_transposed_back_half(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
 #endif
 #if DW1D_DTYPES_F32
-    m.def("dw_1d_fused(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> Tensor");
-    m.def("dw_1d_fused_back(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> (Tensor, Tensor, Tensor)");
-    m.def("dw_1d_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
+    m.def("dw_1d_fused(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_back(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor, Tensor)");
+    m.def("dw_1d_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
     m.def("dw_1d_transposed(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
     m.def("dw_1d_transposed_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
 #endif
 #if DW1D_DTYPES_BF16
-    m.def("dw_1d_causal_bf16(Tensor x, Tensor w) -> Tensor");
-    m.def("dw_1d_causal_back_bf16(Tensor grad, Tensor x, Tensor w) -> (Tensor, Tensor)");
-    m.def("dw_1d_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> Tensor");
-    m.def("dw_1d_fused_bf16(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> Tensor");
-    m.def("dw_1d_fused_back_bf16(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1) -> (Tensor, Tensor, Tensor)");
-    m.def("dw_1d_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
+    m.def("dw_1d_causal_bf16(Tensor x, Tensor w, int activation=0, bool save=False) -> (Tensor, Tensor?)");
+    m.def("dw_1d_causal_back_bf16(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
+    m.def("dw_1d_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_bf16(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_back_bf16(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor, Tensor)");
+    m.def("dw_1d_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
     m.def("dw_1d_transposed_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
     m.def("dw_1d_transposed_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
 #endif

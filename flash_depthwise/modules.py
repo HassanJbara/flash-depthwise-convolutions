@@ -1,28 +1,12 @@
+from __future__ import annotations
+
 import math
 from typing import Literal
 
 import torch
+from torch.utils.checkpoint import checkpoint
 
-from .ops import (
-    dw_1d,
-    dw_1d_bf16,
-    dw_1d_fused,
-    dw_1d_fused_bf16,
-    dw_1d_fused_half,
-    dw_1d_half_pipe,
-)
-
-# require x and w to share this exact dtype.
-_FORWARD_FUNCS = {
-    torch.float32: dw_1d,
-    torch.float16: dw_1d_half_pipe,
-    torch.bfloat16: dw_1d_bf16,
-}
-_FUSED_FORWARD_FUNCS = {
-    torch.float32: dw_1d_fused,
-    torch.float16: dw_1d_fused_half,
-    torch.bfloat16: dw_1d_fused_bf16,
-}
+from .ops import _activation_code, dw_1d, dw_1d_fused
 
 
 def _autocast_input(x: torch.Tensor) -> torch.Tensor:
@@ -33,15 +17,6 @@ def _autocast_input(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
-def _lookup(table, dtype):
-    fn = table.get(dtype)
-    if fn is None:
-        raise TypeError(
-            f"Unsupported input dtype {dtype}; expected float32, float16 or bfloat16"
-        )
-    return fn
-
-
 class DepthwiseConv1d(torch.nn.Module):
     def __init__(
         self,
@@ -50,16 +25,20 @@ class DepthwiseConv1d(torch.nn.Module):
         axis: Literal[0, 1, 2] = 0,
         stride: int = 1,
         antialias: int | bool = False,
+        activation: Literal["relu", "silu"] | None = None,
     ):
         super().__init__()
         if kernel_size < 2:
             raise ValueError(f"kernel_size must be >= 2, got {kernel_size}")
         self.channels = channels
         self.kernel_size = kernel_size
-        self.axis = axis
+        self.axis: Literal[0, 1, 2] = axis
         self.stride = stride
         self.antialias = int(antialias) if antialias else 0
+        _activation_code(activation)
+        self.activation: Literal["relu", "silu"] | None = activation
         self.weight = torch.nn.Parameter(torch.empty(channels, 1, kernel_size))
+        self._antialias_matrix: torch.Tensor | None
         if self.antialias:
             self.register_buffer(
                 "_antialias_matrix",
@@ -110,22 +89,23 @@ class DepthwiseConv1d(torch.nn.Module):
     def taps(self, dtype: torch.dtype) -> torch.Tensor:
         """(K_eff, C) kernel layout expected by the ops."""
         w = self.weight.to(dtype).reshape(self.channels, self.kernel_size).t()
-        if self.antialias:
+        if self._antialias_matrix is not None:
             w = self._antialias_matrix.to(dtype) @ w
         return w
 
     def forward(self, x):
         "x: NHWC (2D) or NDHWC (3D)"
         x = _autocast_input(x)
-        fn = _lookup(_FORWARD_FUNCS, x.dtype)
-        return fn(x, self.taps(x.dtype), self.axis, x.dim() == 5, self.stride)
+        return dw_1d(
+            x, self.taps(x.dtype), self.axis, x.dim() == 5, self.stride, self.activation
+        )
 
 
-class SeparableDepthwiseConv3d(torch.nn.Module):
-    """Depthwise 3D convolution factorized into three axis-wise 1D depthwise
-    convolutions (k x 1 x 1, 1 x k x 1, 1 x 1 x k).
+class SeparableDepthwiseConv(torch.nn.Module):
+    """Depthwise 2D/3D convolution factorized into axis-wise 1D convolutions.
 
-    `fused` only selects the W+H fused kernel; parameters and state dict are identical.
+    Activation follows the final axis. `fused` only selects the W+H slab kernel;
+    parameters and state dict are identical between fused and unfused execution.
     """
 
     def __init__(
@@ -136,40 +116,60 @@ class SeparableDepthwiseConv3d(torch.nn.Module):
         stride: int = 1,
         antialias: int = 0,
         checkpoint: bool = False,
+        activation: Literal["relu", "silu"] | None = None,
+        spatial_dims: Literal[2, 3] = 3,
     ):
         super().__init__()
+        if spatial_dims not in (2, 3):
+            raise ValueError("spatial_dims must be 2 or 3")
+        self.spatial_dims = spatial_dims
         self.fused = fused
         self.checkpoint = checkpoint
-        self.conv_w, self.conv_h, self.conv_d = (
-            DepthwiseConv1d(channels, kernel_size, axis, stride, antialias)
-            for axis in range(3)
+        self.activation: Literal["relu", "silu"] | None = activation
+        self.conv_w = DepthwiseConv1d(channels, kernel_size, 0, stride, antialias)
+        self.conv_h = DepthwiseConv1d(
+            channels,
+            kernel_size,
+            1,
+            stride,
+            antialias,
+            activation=activation if spatial_dims == 2 else None,
+        )
+        self.conv_d = (
+            DepthwiseConv1d(
+                channels, kernel_size, 2, stride, antialias, activation=activation
+            )
+            if spatial_dims == 3
+            else None
         )
 
     def forward(self, x):
-        "x: NCDHW, ideally channels_last_3d (otherwise copied)"
-        x = x.permute(0, 2, 3, 4, 1)
+        "x: NCHW or NCDHW, ideally channels_last or channels_last_3d."
+        if x.dim() != self.spatial_dims + 2:
+            raise ValueError(f"Expected {self.spatial_dims + 2}D input, got {x.dim()}D")
+        x = x.movedim(1, -1)
         if not x.is_contiguous():
             x = x.contiguous()
         x = _autocast_input(x)
-        fn_hw = None
         if self.fused:
-            fn_hw = lambda x: _lookup(_FUSED_FORWARD_FUNCS, x.dtype)(
+            fn_hw = lambda x: dw_1d_fused(
                 x,
                 self.conv_w.taps(x.dtype),
                 self.conv_h.taps(x.dtype),
-                True,
+                self.spatial_dims == 3,
                 self.conv_w.stride,
                 self.conv_h.stride,
+                self.activation if self.spatial_dims == 2 else None,
             )
         else:
             fn_hw = lambda x: self.conv_h(self.conv_w(x))
 
-        fn = lambda x: self.conv_d(fn_hw(x))
+        fn = fn_hw
+        if self.conv_d is not None:
+            conv_d = self.conv_d
+            fn = lambda x: conv_d(fn_hw(x))
         if self.checkpoint:
-            fn = torch.utils.checkpoint.checkpoint(
-                use_reentrant=False,
-                preserve_rng_state=False,
-            )(fn)
-
-        x = fn(x)
-        return x.permute(0, 4, 1, 2, 3)
+            x = checkpoint(fn, x, use_reentrant=False, preserve_rng_state=False)
+        else:
+            x = fn(x)
+        return x.movedim(-1, 1)

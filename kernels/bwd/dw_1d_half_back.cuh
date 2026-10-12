@@ -216,16 +216,17 @@ static void dispatch_dW_h2_r_c(int dbf, int k, const E *x, const E *v, float *dW
 template <typename E>
 static inline void dispatch_back_h2_accum(int c, const int *spatial, int rank, int k, const E *x,
                                           const E *w, E *dX, float *dWf, const E *v, int N,
-                                          cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1)
+                                          cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1,
+                                          Dw1dActivation activation = Dw1dActivation::None, const E *preactivation = nullptr)
 {
     if (k <= DW1D_BACK_H2_FUSED_KHI)
     {
-        dispatch_fused_back_h2_mt(c, spatial, rank, k, x, w, v, dWf, dX, N, stream, axis, s);
+        dispatch_fused_back_h2_mt(c, spatial, rank, k, x, w, v, dWf, dX, N, stream, axis, s, activation, preactivation);
     }
     else
     {
-        dispatch_dX_h2_mt(c, spatial, rank, k, w, v, dX, N, stream, axis, s);
-        dispatch_dW_h2_r_mt(c, spatial, rank, k, x, v, dWf, N, stream, axis, s);
+        dispatch_dX_h2_mt(c, spatial, rank, k, w, v, dX, N, stream, axis, s, activation, preactivation);
+        dispatch_dW_h2_r_mt(c, spatial, rank, k, x, v, dWf, N, stream, axis, s, activation, preactivation);
     }
 }
 
@@ -236,13 +237,14 @@ static inline void dispatch_back_h2_accum(int c, const int *spatial, int rank, i
 template <typename E>
 static inline void dispatch_back_h2_mt(int c, const int *spatial, int rank, int k, const E *x,
                                        const E *w, E *dX, E *dW, const E *v, int N,
-                                       cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1)
+                                       cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W, int s = 1,
+                                       Dw1dActivation activation = Dw1dActivation::None, const E *preactivation = nullptr)
 {
     float *dWf = nullptr;
     cudaMallocAsync(&dWf, (size_t)k * c * sizeof(float), stream);
     cudaMemsetAsync(dWf, 0, (size_t)k * c * sizeof(float), stream);
 
-    dispatch_back_h2_accum(c, spatial, rank, k, x, w, dX, dWf, v, N, stream, axis, s);
+    dispatch_back_h2_accum(c, spatial, rank, k, x, w, dX, dWf, v, N, stream, axis, s, activation, preactivation);
 
     const long long n = (long long)k * c;
     const int nthr2 = 256, nblk2 = (int)((n + nthr2 - 1) / nthr2);
