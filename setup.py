@@ -36,6 +36,7 @@ dtypes = [
 activations = [
     t for t in os.environ.get("DW1D_ACTIVATIONS", "none").replace(",", " ").split()
 ]
+causal = gen_slices._parse_causal(os.environ.get("DW1D_CAUSAL", "1"))
 gen_slices.main(
     k_min=k_min,
     k_max=k_max,
@@ -45,6 +46,7 @@ gen_slices.main(
     k_bucket_size=k_bucket_size,
     dtypes=dtypes,
     activations=activations,
+    causal=causal,
 )
 
 sources = ["csrc/dw_1d_ext.cu"] + sorted(

@@ -139,6 +139,20 @@ Numeric PyTorch `padding=K//2` is equivalent only for odd K; with even K it prod
 
 ## Causal 1D forward
 
+Causal kernels are included by default. Set `DW1D_CAUSAL=0` when building to
+skip all causal forward/backward slices and their activation variants:
+
+```sh
+DW1D_CAUSAL=0 pip install . --no-build-isolation
+python gen_slices.py --no-causal
+```
+
+The generator also reads `DW1D_CAUSAL` (`0` or `1`); explicit `--causal` or
+`--no-causal` overrides the environment. This filter combines with `DW1D_DTYPES`
+and `DW1D_ACTIVATIONS`. Regeneration removes stale generated causal slices.
+The generated `DW1D_CAUSAL` define gates causal operator registration, so causal
+ops are unavailable in builds with this flag disabled, just like excluded dtypes.
+
 `flash_depthwise.ops.dw_1d_causal(x, w)` takes contiguous `x[N,L,C]` and `w[K,C]` and returns
 `[N,L,C]`. It inserts a zero-copy singleton height dimension internally and uses the existing
 W-axis FP32 tiles. For output position `t`, tap `k` reads `x[t+k-(K-1)]`, with out-of-range

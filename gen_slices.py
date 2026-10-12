@@ -286,6 +286,12 @@ def _filter_dtypes(families: list[Family], dtypes: list[str]) -> list[Family]:
 _DTYPE_ALIASES = {"half": "fp16", "float32": "f32", "float": "f32"}
 
 
+def _parse_causal(raw: str) -> bool:
+    if raw not in ("0", "1"):
+        raise ValueError(f"DW1D_CAUSAL: unknown value {raw!r} (want 0 or 1)")
+    return raw == "1"
+
+
 def _parse_dtypes(raw: str) -> list[str]:
     dtypes = []
     for tok in raw.replace(",", " ").split():
@@ -390,6 +396,7 @@ def gen_config_header(
     dtypes: list[str],
     out_name: str = "dw_1d_config.gen.cuh",
     activations: list[str] | None = None,
+    causal: bool = True,
 ) -> pathlib.Path:
     content = (
         BANNER
@@ -403,6 +410,7 @@ def gen_config_header(
         + f"#define DW1D_DTYPES_F32 {1 if 'f32' in dtypes else 0}\n"
         + f"#define DW1D_DTYPES_FP16 {1 if 'fp16' in dtypes else 0}\n"
         + f"#define DW1D_DTYPES_BF16 {1 if 'bf16' in dtypes else 0}\n"
+        + f"#define DW1D_CAUSAL {int(causal)}\n"
         + f"#define DW1D_ACTIVATIONS_RELU {1 if activations and 'relu' in activations else 0}\n"
         + f"#define DW1D_ACTIVATIONS_SILU {1 if activations and 'silu' in activations else 0}\n"
     )
@@ -596,6 +604,12 @@ def parse_args() -> argparse.Namespace:
         help="Subset of: f32 fp16 bf16 (default all). Also via the DW1D_DTYPES env var.",
     )
     parser.add_argument(
+        "--causal",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Include causal kernels (default DW1D_CAUSAL env or 1). Use --no-causal to skip them.",
+    )
+    parser.add_argument(
         "--activations",
         nargs="+",
         default=None,
@@ -613,6 +627,7 @@ def main(
     k_bucket_size: int = 8,
     dtypes: list[str] | None = None,
     activations: list[str] | None = None,
+    causal: bool = True,
 ) -> None:
     if s_values is None:
         s_values = [1, 2, 3, 4]
@@ -628,8 +643,11 @@ def main(
         s_values=s_values,
         k_bucket_size=k_bucket_size,
     )
-    gen_config_header(config, dtypes, activations=activations)
-    families = _activation_families(_filter_dtypes(FAMILIES, dtypes), activations)
+    gen_config_header(config, dtypes, activations=activations, causal=causal)
+    families = _filter_dtypes(FAMILIES, dtypes)
+    if not causal:
+        families = [f for f in families if "causal" not in f.key.split("_")]
+    families = _activation_families(families, activations)
     written = gen_slice_files(config, families)
     # Split into f32/h2 headers (not one combined backward header): dispatch_back_f32 needs
     # the f32 _mt functions declared BEFORE it, and dispatch_back_h2_accum needs the h2 _mt
@@ -651,7 +669,7 @@ def main(
     print(
         f"generated dw_1d_config.gen.cuh + {len(written)} slice files + 3 router headers "
         f"(k_min={k_min}, k_max={k_max}, c_step={c_step}, c_max={c_max}, "
-        f"s_values={s_values}, k_bucket_size={k_bucket_size}, dtypes={dtypes}, activations={activations})"
+        f"s_values={s_values}, k_bucket_size={k_bucket_size}, dtypes={dtypes}, activations={activations}, causal={causal})"
     )
 
 
@@ -668,6 +686,9 @@ if __name__ == "__main__":
     activations = args.activations
     if activations is None:
         activations = _parse_activations(_os.environ.get("DW1D_ACTIVATIONS", "none"))
+    causal = args.causal
+    if causal is None:
+        causal = _parse_causal(_os.environ.get("DW1D_CAUSAL", "1"))
     main(
         k_min=args.k_min,
         k_max=args.k_max,
@@ -677,4 +698,5 @@ if __name__ == "__main__":
         k_bucket_size=args.k_bucket_size,
         dtypes=dtypes,
         activations=activations,
+        causal=causal,
     )

@@ -144,6 +144,7 @@ Dw1dForwardResult dw_1d_cuda(
     return {out, state};
 }
 
+#if DW1D_CAUSAL
 Dw1dForwardResult dw_1d_causal_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w, const int64_t activation = 0, const bool save = false)
@@ -222,8 +223,10 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda(
                                 N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<float>(*state) : nullptr);
     return std::make_tuple(dX, dW);
 }
+#endif // DW1D_CAUSAL
 #endif // DW1D_DTYPES_F32
 
+#if DW1D_CAUSAL
 template <typename E>
 Dw1dForwardResult dw_1d_causal_cuda_h2(
     const torch::stable::Tensor &x,
@@ -309,6 +312,8 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda_
     cudaFreeAsync(dWf, stream);
     return std::make_tuple(dX, dW);
 }
+
+#endif // DW1D_CAUSAL
 
 #if DW1D_DTYPES_F32
 Dw1dForwardResult dw_1d_fused_cuda(
@@ -1130,12 +1135,16 @@ STABLE_TORCH_LIBRARY(flash_depthwise, m)
 {
 #if DW1D_DTYPES_F32
     m.def("dw_1d(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
+#if DW1D_CAUSAL
     m.def("dw_1d_causal(Tensor x, Tensor w, int activation=0, bool save=False) -> (Tensor, Tensor?)");
     m.def("dw_1d_causal_back(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
 #endif
+#endif
 #if DW1D_DTYPES_FP16
+#if DW1D_CAUSAL
     m.def("dw_1d_causal_half(Tensor x, Tensor w, int activation=0, bool save=False) -> (Tensor, Tensor?)");
     m.def("dw_1d_causal_back_half(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
+#endif
     m.def("dw_1d_half_pipe(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
     m.def("dw_1d_fused_half(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
     m.def("dw_1d_fused_back_half(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor, Tensor)");
@@ -1151,8 +1160,10 @@ STABLE_TORCH_LIBRARY(flash_depthwise, m)
     m.def("dw_1d_transposed_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
 #endif
 #if DW1D_DTYPES_BF16
+#if DW1D_CAUSAL
     m.def("dw_1d_causal_bf16(Tensor x, Tensor w, int activation=0, bool save=False) -> (Tensor, Tensor?)");
     m.def("dw_1d_causal_back_bf16(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
+#endif
     m.def("dw_1d_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
     m.def("dw_1d_fused_bf16(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
     m.def("dw_1d_fused_back_bf16(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor, Tensor)");
@@ -1166,12 +1177,16 @@ STABLE_TORCH_LIBRARY_IMPL(flash_depthwise, CUDA, m)
 {
 #if DW1D_DTYPES_F32
     m.impl("dw_1d", TORCH_BOX(&dw_1d_cuda));
+#if DW1D_CAUSAL
     m.impl("dw_1d_causal", TORCH_BOX(&dw_1d_causal_cuda));
     m.impl("dw_1d_causal_back", TORCH_BOX(&dw_1d_causal_back_cuda));
 #endif
+#endif
 #if DW1D_DTYPES_FP16
+#if DW1D_CAUSAL
     m.impl("dw_1d_causal_half", TORCH_BOX(&dw_1d_causal_cuda_h2<half>));
     m.impl("dw_1d_causal_back_half", TORCH_BOX(&dw_1d_causal_back_cuda_h2<half>));
+#endif
     m.impl("dw_1d_half_pipe", TORCH_BOX(&dw_1d_cuda_h2<half>));
     m.impl("dw_1d_fused_half", TORCH_BOX(&dw_1d_fused_h2_cuda<half>));
     m.impl("dw_1d_fused_back_half", TORCH_BOX(&dw_1d_fused_back_h2_cuda<half>));
@@ -1187,8 +1202,10 @@ STABLE_TORCH_LIBRARY_IMPL(flash_depthwise, CUDA, m)
     m.impl("dw_1d_transposed_back", TORCH_BOX(&dw_1d_transposed_back_cuda));
 #endif
 #if DW1D_DTYPES_BF16
+#if DW1D_CAUSAL
     m.impl("dw_1d_causal_bf16", TORCH_BOX(&dw_1d_causal_cuda_h2<__nv_bfloat16>));
     m.impl("dw_1d_causal_back_bf16", TORCH_BOX(&dw_1d_causal_back_cuda_h2<__nv_bfloat16>));
+#endif
     m.impl("dw_1d_bf16", TORCH_BOX(&dw_1d_cuda_h2<__nv_bfloat16>));
     m.impl("dw_1d_fused_bf16", TORCH_BOX(&dw_1d_fused_h2_cuda<__nv_bfloat16>));
     m.impl("dw_1d_fused_back_bf16", TORCH_BOX(&dw_1d_fused_back_h2_cuda<__nv_bfloat16>));
