@@ -7,6 +7,39 @@ and `dX[N][D][D][C]`. Axis-generic (W/H/Z) via the same `Dw1dAxis` template as t
 The sliced standalone backward dispatchers accept independent spatial extents and per-axis stride
 via `Dw1dExtents`, including non-square 2D and non-cubic 3D shapes.
 
+## Optional activation backward
+
+Combined dX+dW kernels (single-line and coarsened), separate dX/dW kernels, and
+causal/scalar C=3 variants accept the compile-time `Dw1dActivation` policy used by
+forward. For `Relu` or `Silu`, pass the matching saved pre-activation buffer as the
+final argument. It must have the forward output's layout, size, and dtype and
+remain valid until the backward work completes. Unlike inference forward,
+activated backward requires a non-null saved-state pointer.
+
+The derivative is applied when upstream gradients are loaded, before staging or
+convolution accumulation, so both dX and dW consume the corrected gradient without
+an extra pointwise launch. Padding positions do not read saved state. ReLU passes
+the upstream gradient only for positive pre-activation values (zero has derivative
+zero). SiLU uses `sigmoid(z) * (1 + z * (1 - sigmoid(z)))`.
+
+FP16/BF16 ReLU masks the original scalar or packed upstream value directly: it
+does not convert a gradient to FP32 and back merely to pass it through or zero it.
+SiLU still uses FP32 arithmetic and rounds the result for compact gradient staging.
+For sampled K=9/C=32/DBF=8 combined-backward kernels, the ReLU change removed one
+packed conversion instruction without increasing register or shared-memory use;
+matched event timings differed by less than 0.2%, so no meaningful speedup is claimed.
+
+For FP16/BF16, derivative math uses FP32, but the corrected upstream gradient is
+rounded back to the input dtype before entering the existing convolution backward
+math. FP32 dW accumulation and its existing final cast are unchanged. `None`
+retains the original gradient loads and never accesses saved state. Header helpers
+retain their existing caller-owned dW initialization/accumulation contracts; adding
+activation does not introduce a new zeroing or allocation step.
+
+Use the focused probe described in `dw_1d.md`; family 3 directly checks separate
+kernels even when the configured runtime crossover routes all K to combined
+backward. Generated routers and public autograd integration still select `None`.
+
 The fp32 and fp16/bf16 standalone backward and transposed operations support C=3 in addition to
 the 32-step channel walk. Small K uses a fused dX+dW kernel; large K uses separate dX and dW
 kernels. The scalar fp16/bf16 C=3 path accumulates dW in fp32 before casting, while C=32+ keeps

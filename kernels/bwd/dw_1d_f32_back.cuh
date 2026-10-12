@@ -56,9 +56,11 @@ static inline void dispatch_back_f32(int c, const int *spatial, int rank, int k,
 // reuses it across the chunk's KC taps: shared loads drop from K*RX to (K/KC)*(RX+KC-1) (~3x @KC=8).
 // The rolling [KC][CB] dwp keeps smem small (2 blocks/SM up to K=127). The register window is
 // clamped to SW-1 so the trailing partial chunk never reads OOB (those lanes feed kx>=K, unused).
-template <int K, int RX, int CB, int DBT, int KC, int S, bool TrivialT, bool Causal = false>
+template <int K, int RX, int CB, int DBT, int KC, int S, bool TrivialT, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None>
 __global__ void dw1d_dW_f32_r(const float *__restrict__ x, const float *__restrict__ v,
-                              float *__restrict__ dW, int C, int D, int Dout, int Targ)
+                              float *__restrict__ dW, int C, int D, int Dout, int Targ,
+                              const float *__restrict__ preactivation = nullptr)
 {
     constexpr int DB = DBT * RX;
     constexpr int SW = (DB - 1) * S + K;
@@ -90,7 +92,9 @@ __global__ void dw1d_dW_f32_r(const float *__restrict__ x, const float *__restri
     for (int s = tx; s < DB; s += blockDim.y)
     {
         const int gcol = base + s; // output (Dout-space) position -- v lives in Dout-space, no *S
-        vc[s][ch] = (gcol < Dout) ? v[((leadingIdx * Dout + gcol) * T + trailingIdx) * C + c] : 0.f;
+        vc[s][ch] = (gcol < Dout)
+                ? dw1d_load_grad<Activation>(v, preactivation, ((leadingIdx * Dout + gcol) * T + trailingIdx) * C + c)
+                : 0.f;
     }
     __syncthreads();
 
@@ -136,8 +140,10 @@ __global__ void dw1d_dW_f32_r(const float *__restrict__ x, const float *__restri
     }
 }
 
-template <int C, int DBF, int S, int KC = 16, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, bool Causal = false>
-static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, Dw1dExtents e, cudaStream_t stream = 0)
+template <int C, int DBF, int S, int KC = 16, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None>
+static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, Dw1dExtents e,
+                              cudaStream_t stream = 0, const float *preactivation = nullptr)
 {
     if constexpr (K <= Khi)
     {
@@ -161,19 +167,19 @@ static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, 
             const size_t smem = (size_t)(SW + DB + KCc) * CBF * sizeof(float);
             if (e.t == 1)
             {
-                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, true, Causal>,
+                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, true, Causal, Activation>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, true, Causal><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
+                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, true, Causal, Activation><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t, preactivation);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, false, Causal>,
+                cudaFuncSetAttribute(dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, false, Causal, Activation>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, false, Causal><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t);
+                dw1d_dW_f32_r<K, RX, CBF, DBF, KCc, S, false, Causal, Activation><<<g, b, smem, stream>>>(x, v, dW, C, D, Dout, e.t, preactivation);
             }
         }
         else
-            dispatch_dW_f32_r<C, DBF, S, KC, K + 1, Khi, Causal>(k, x, v, dW, e, stream);
+            dispatch_dW_f32_r<C, DBF, S, KC, K + 1, Khi, Causal, Activation>(k, x, v, dW, e, stream, preactivation);
     }
 }
 
@@ -220,9 +226,11 @@ static void dispatch_dW_f32_r_cwalk(int c, int k, const float *x, const float *v
 // can be gathered directly from a v window without ever touching x or a reversed-weight copy
 // of w. At S=1 (hardcoded by the dispatcher below; the kernel stays generic over S) this
 // collapses to the textbook sum_kx v[ipos-kx+r]*w[kx], addressed through the v window below.
-template <int K, int RX, int CB, int DBT, int S, bool TrivialT, bool Causal = false>
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None>
 __global__ void dw1d_dX_f32(const float *__restrict__ w, const float *__restrict__ v,
-                            float *__restrict__ dX, int C, int D, int Dout, int Targ)
+                            float *__restrict__ dX, int C, int D, int Dout, int Targ,
+                            const float *__restrict__ preactivation = nullptr)
 {
     constexpr int DB = DBT * RX;
     constexpr int JMAX = (K + S - 1) / S;           // max taps contributing to any single ipos
@@ -252,7 +260,9 @@ __global__ void dw1d_dX_f32(const float *__restrict__ w, const float *__restrict
     for (int s = tx; s < VW; s += blockDim.y)
     {
         const int opos = oposLo + s;
-        sv[s][ch] = (opos >= 0 && opos < Dout) ? v[((leadingIdx * Dout + opos) * T + trailingIdx) * C + c] : 0.f;
+        sv[s][ch] = (opos >= 0 && opos < Dout)
+                ? dw1d_load_grad<Activation>(v, preactivation, ((leadingIdx * Dout + opos) * T + trailingIdx) * C + c)
+                : 0.f;
     }
     __syncthreads();
 
@@ -315,9 +325,10 @@ __global__ void dw1d_dX_f32(const float *__restrict__ w, const float *__restrict
     }
 }
 
-template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, bool Causal = false>
+template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_dX_f32(int k, const float *w, const float *v, float *dX, Dw1dExtents e,
-                            cudaStream_t stream = 0)
+                            cudaStream_t stream = 0, const float *preactivation = nullptr)
 {
     if constexpr (K <= Khi)
     {
@@ -330,12 +341,12 @@ static void dispatch_dX_f32(int k, const float *w, const float *v, float *dX, Dw
             dim3 b(CBF, DBF);
             dim3 g((unsigned)e.lines, (D + DB - 1) / DB, C / CBF);
             if (e.t == 1)
-                dw1d_dX_f32<K, RX, CBF, DBF, S, true, Causal><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
+                dw1d_dX_f32<K, RX, CBF, DBF, S, true, Causal, Activation><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t, preactivation);
             else
-                dw1d_dX_f32<K, RX, CBF, DBF, S, false, Causal><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t);
+                dw1d_dX_f32<K, RX, CBF, DBF, S, false, Causal, Activation><<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t, preactivation);
         }
         else
-            dispatch_dX_f32<C, DBF, S, K + 1, Khi, Causal>(k, w, v, dX, e, stream);
+            dispatch_dX_f32<C, DBF, S, K + 1, Khi, Causal, Activation>(k, w, v, dX, e, stream, preactivation);
     }
 }
 

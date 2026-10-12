@@ -5,6 +5,58 @@ Op: 1D depthwise conv along ONE spatial axis of an NHWC tensor (2D `x[N][H][W][C
 `left = (K-1)//2`, `right = K-1-left`, stride
 `S` in {1,2,3,4}. Spatial extents are independent — nothing requires `H==W`.
 
+## Optional kernel activation
+
+The forward kernels and header-only launch helpers accept a trailing compile-time
+`Dw1dActivation` argument: `None` (default), `Relu`, or `Silu`. Ordinary and causal
+passes support all three choices in FP32, FP16, and BF16, including packed channels
+and the scalar C=3 path. Activation is fused into the output epilogue.
+
+Activated launches accept a final, optional `preactivation` pointer. For training,
+provide a separate caller-owned buffer with the output's layout, size, and dtype;
+forward stores the convolution result there before applying activation. Pass null
+for inference. `None` performs no activation or saved-state accesses.
+
+FP16/BF16 first round the FP32 convolution accumulator to the output dtype, then
+evaluate activation in FP32 and round the activated output. The saved value is that
+rounded convolution result, matching the intermediate dtype of separate PyTorch
+convolution and activation operations rather than activating the unrounded accumulator.
+
+An FP32-before-rounding forward experiment was measured with pinned K=9, C=32,
+DBF=8, working extent 256, and 4096 folded lines on sm_89. Independent-process
+CUDA-event comparisons in FP16/BF16 showed less than 0.3% inference difference;
+state-saving FP16 runs could be about 2% slower. This did not justify changing the
+precision contract, so forward rounding and compact saved/shared buffers remain.
+These are narrow probe results, not a general performance claim.
+
+These are kernel/header interfaces only. The generated slice routers, extension
+operators, Python functions, and modules still select `None`; activated public API
+integration is deferred. Transposed activation is not included.
+
+The standalone probe pins K, C, stride, tile size, and kernel family rather than
+compiling the complete dispatch tree:
+
+```sh
+nvcc -arch=sm_89 -O3 --use_fast_math -I. -DPROBE_ACTIVATED -DPROBE_DTYPE=0 -DPROBE_FAMILY=3 tests/activation_probe.cu -o /tmp/dw_activation_probe
+/tmp/dw_activation_probe 19
+```
+
+Use the actual GPU architecture in place of `sm_89`. `PROBE_DTYPE=0/1/2` selects
+FP32/FP16/BF16; `PROBE_FAMILY=0/1/2/3` selects forward-only, single-line combined
+backward, coarsened combined backward, or separate dX/dW. `PROBE_ACTIVATED` tests
+`None`, ReLU, and SiLU, including saved-state and inference forward. `PROBE_K`,
+`PROBE_C`, `PROBE_S`, `PROBE_T`, and `PROBE_CAUSAL` pin additional configuration.
+`PROBE_LAUNCH_HELPERS` and `PROBE_BACK_HELPERS` exercise the header launch helpers.
+Only execute a probe after its compile succeeds to avoid testing a stale binary.
+
+With `PROBE_ACTIVATED`, the same binary supports
+`/tmp/dw_activation_probe bench <activation> <save> <extent> <lines> <iterations>`.
+Activation is 0=None, 1=ReLU, or 2=SiLU; `save=1` enables forward saved state.
+Family 0 times forward; other families time backward with its required saved state
+and existing dW zeroing. The probe warms up separately and reports the minimum of
+five CUDA-event timing rounds. Compare matched configurations in independent
+processes; always check the printed K, dtype, family, stride, and DBF.
+
 ## Native even K and padding
 
 Even K uses the same CUDA kernels, not a weight-extension or PyTorch fallback.

@@ -26,9 +26,11 @@
 // Dout = floor((D-1)/S)+1, with left padding (K-1)/2 and total padding K-1.
 // At S=1 this matches PyTorch same padding. Dout==D and this is bit-identical to the unstrided kernel it replaces
 // (SW=(DBT*RX-1)*S+K == DBT*RX+K-1, sm[(o0+rx)*S+kx] == sm[o0+rx+kx]).
-template <int K, int RX, int CB, int DBT, int S, bool TrivialT, int ROWS = 1, bool Causal = false>
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT, int ROWS = 1, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None>
 __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ w,
-                         float *__restrict__ out, int C, int D, int Dout, int Targ, long long NLines)
+                         float *__restrict__ out, int C, int D, int Dout, int Targ, long long NLines,
+                         float *__restrict__ preactivation = nullptr)
 {
     constexpr int SW = (DBT * RX - 1) * S + K; // input positions needed for one block's output tile
     static_assert((long long)ROWS * SW * CB * (long long)sizeof(float) <= 48LL * 1024LL,
@@ -104,7 +106,16 @@ __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ 
     {
         const int workingIdx = workingStart + o0 + j;
         if (workingIdx < Dout)
-            out[oaddr] = acc[j];
+        {
+            if constexpr (Activation == Dw1dActivation::None)
+                out[oaddr] = acc[j];
+            else
+            {
+                if (preactivation)
+                    preactivation[oaddr] = acc[j];
+                out[oaddr] = dw1d_activate<Activation>(acc[j]);
+            }
+        }
     }
 }
 
@@ -117,9 +128,10 @@ __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ 
 // grid.x carries the folded non-working-dim count (N*D*D can exceed the 65535 grid.y/z cap);
 // grid.z carries the channel-group count.
 
-template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, bool Causal = false>
+template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_smem_f32_dbf(int k, const float *x, const float *w, float *o, Dw1dExtents e,
-                                  cudaStream_t stream = 0)
+                                  cudaStream_t stream = 0, float *preactivation = nullptr)
 {
     if constexpr (K <= Khi)
     {
@@ -133,12 +145,12 @@ static void dispatch_smem_f32_dbf(int k, const float *x, const float *w, float *
             dim3 b(CBF, DBF, ROWS);
 
             if (e.t == 1)
-                dw1d_f32<K, RX, CBF, DBF, S, true, ROWS, Causal><<<g, b, 0, stream>>>(x, w, o, C, e.dwork, e.dout, e.t, e.lines);
+                dw1d_f32<K, RX, CBF, DBF, S, true, ROWS, Causal, Activation><<<g, b, 0, stream>>>(x, w, o, C, e.dwork, e.dout, e.t, e.lines, preactivation);
             else
-                dw1d_f32<K, RX, CBF, DBF, S, false, ROWS, Causal><<<g, b, 0, stream>>>(x, w, o, C, e.dwork, e.dout, e.t, e.lines);
+                dw1d_f32<K, RX, CBF, DBF, S, false, ROWS, Causal, Activation><<<g, b, 0, stream>>>(x, w, o, C, e.dwork, e.dout, e.t, e.lines, preactivation);
         }
         else
-            dispatch_smem_f32_dbf<C, DBF, S, K + 1, Khi, Causal>(k, x, w, o, e, stream);
+            dispatch_smem_f32_dbf<C, DBF, S, K + 1, Khi, Causal, Activation>(k, x, w, o, e, stream, preactivation);
     }
 }
 

@@ -9,6 +9,29 @@ same K. Each pass uses left padding `(K-1)//2` and right padding `K-1-left`, so 
 K preserves the same output extents as odd K. The slab strategy, intermediate sizes,
 dtype precision, and backward crossover thresholds are unchanged.
 
+## Optional final activation
+
+Kernel-level `dw1d_fused_slab_activated<SB, Activation>` and
+`dw1d_fused_back_slab_activated<SB, Activation>` accept caller-provided launch
+callbacks, allowing pinned header-only callers without activated slice generation.
+Activation is applied only after the final H pass: W's intermediate remains an
+ordinary convolution output. Existing deployed slab dispatchers remain unchanged
+and select no activation.
+
+For activated training, save H's pre-activation in a full-output buffer, not the
+reused slab scratch. Forward offsets saved state by each slab's output-plane
+offset; a null pointer selects inference. Activated backward requires that saved
+buffer and applies the derivative only to H's incoming gradient. W backward uses
+dmid without applying the derivative again. The W intermediate is recomputed as
+before, and both weight gradients accumulate across every slab into caller-owned
+FP32 buffers; any FP16/BF16 weight-gradient cast occurs after all slabs finish.
+The low-precision rounding contract is the same as the standalone kernels.
+
+Add `-DPROBE_SLAB` to the standalone activation probe to check final-only forward,
+saved state, inference, dX, and both weight gradients. `PROBE_S` and `PROBE_SH`
+select W/H strides; `PROBE_T>1` tests folded 3D planes. The probe includes a short
+final slab and rectangular extents. Python/extension integration is deferred.
+
 > **Recorded on an L4 (300 GB/s, 48 MB L2); the current box is an L40S (864 GB/s, 96 MB L2).**
 > The SB tuning below is a direct function of L2 size and is therefore stale — SB=16 (64 MB) no
 > longer exceeds L2. Re-measure before trusting the SB defaults.

@@ -71,10 +71,12 @@ static inline Dw1dFusedPlanes dw1d_fused_planes(int c, const int *spatial, int r
 // *shape*/register-cap change, unrelated to any actual coarsening benefit at G==1. The dispatcher
 // only ever calls this variant when G==1 (dw1d_back_g_for(D)==1, i.e. D>32), which zero-risk
 // guarantees no regression there: it is exactly the kernel that shipped before this work.
-template <int K, int RX, int CB, int DBT, int S, bool TrivialT>
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT,
+          Dw1dActivation Activation = Dw1dActivation::None>
 __global__ void dw1d_fused_back_f32_single(const float *__restrict__ x, const float *__restrict__ w,
                                            const float *__restrict__ v, float *__restrict__ dW,
-                                           float *__restrict__ dX, int C, int D, int Dout, int Targ)
+                                           float *__restrict__ dX, int C, int D, int Dout, int Targ,
+                                           const float *__restrict__ preactivation = nullptr)
 {
     constexpr int DB = DBT * RX;
     constexpr int JMAX = (K + S - 1) / S;
@@ -101,7 +103,9 @@ __global__ void dw1d_fused_back_f32_single(const float *__restrict__ x, const fl
     for (int s = tx; s < VW; s += blockDim.y)
     {
         const int opos = oposLo + s;
-        sv[s][ch] = (opos >= 0 && opos < Dout) ? v[((leadingIdx * Dout + opos) * T + trailingIdx) * C + c] : 0.f;
+        sv[s][ch] = (opos >= 0 && opos < Dout)
+                ? dw1d_load_grad<Activation>(v, preactivation, ((leadingIdx * Dout + opos) * T + trailingIdx) * C + c)
+                : 0.f;
     }
     for (int s = tx; s < K; s += blockDim.y)
         dwp[s][ch] = 0.f;
@@ -187,10 +191,12 @@ __global__ void dw1d_fused_back_f32_single(const float *__restrict__ x, const fl
 // the coarsened variant below for the same reason as dw1d_fused_back_f32_single (see its
 // comment): the coarsened kernel's loop+launch_bounds regress large-K, S=2 codegen even at G==1.
 // The dispatcher only calls this variant when G==1.
-template <int K, int RX, int CB, int DBT, int S, bool TrivialT, typename E>
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT, typename E,
+          Dw1dActivation Activation = Dw1dActivation::None>
 __global__ void dw1d_fused_back_h2_single(const E *__restrict__ x, const E *__restrict__ w,
                                           const E *__restrict__ v, float *__restrict__ dW,
-                                          E *__restrict__ dX, int C, int D, int Dout, int Targ)
+                                          E *__restrict__ dX, int C, int D, int Dout, int Targ,
+                                          const E *__restrict__ preactivation = nullptr)
 {
     using Tr = Dw1dPair<E>;
     using P = typename Tr::P;
@@ -229,7 +235,9 @@ __global__ void dw1d_fused_back_h2_single(const E *__restrict__ x, const E *__re
     for (int s = tx; s < VW; s += blockDim.y)
     {
         const int opos = oposLo + s;
-        sv[s][ch] = (opos >= 0 && opos < Dout) ? v2[((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c] : Tr::zero();
+        sv[s][ch] = (opos >= 0 && opos < Dout)
+                ? dw1d_load_grad_pair<Activation, E>(v2, preactivation, ((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c)
+                : Tr::zero();
     }
     for (int s = tx; s < K; s += blockDim.y)
     {
@@ -324,12 +332,13 @@ __global__ void dw1d_fused_back_h2_single(const E *__restrict__ x, const E *__re
 // __launch_bounds__ reasoning as the f32 kernel applies (see its comment) -- strict cap only at
 // the large CB*DBT=512 case, permissive elsewhere; in practice dead code today since G>1 only
 // launches at small CB*DBT.
-template <int K, int RX, int CB, int DBT, int S, bool TrivialT, typename E>
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT, typename E,
+          Dw1dActivation Activation = Dw1dActivation::None>
 __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
     __global__ void dw1d_fused_back_h2(const E *__restrict__ x, const E *__restrict__ w,
                                        const E *__restrict__ v, float *__restrict__ dW,
                                        E *__restrict__ dX, int C, int D, int Dout, int Targ,
-                                       long long NLines, int G)
+                                       long long NLines, int G, const E *__restrict__ preactivation = nullptr)
 {
     using Tr = Dw1dPair<E>;
     using P = typename Tr::P;
@@ -380,7 +389,9 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
         for (int s = tx; s < VW; s += blockDim.y)
         {
             const int opos = oposLo + s;
-            sv[s][ch] = (lineValid && opos >= 0 && opos < Dout) ? v2[((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c] : Tr::zero();
+            sv[s][ch] = (lineValid && opos >= 0 && opos < Dout)
+                            ? dw1d_load_grad_pair<Activation, E>(v2, preactivation, ((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c)
+                            : Tr::zero();
         }
         __syncthreads(); // RAW for sv (+ dwx/dwy zero on g==0); also the WAR barrier for the PREVIOUS g's sv reads
 
@@ -487,7 +498,8 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
 // of a race, not a deterministic logic bug). Left for a dedicated future debugging session. Also
 // out of reach here since this kernel is never launched at the D>=128 shapes where it was seen
 // (G==1 there routes to dw1d_fused_back_f32_single).
-template <int K, int RX, int CB, int DBT, int S, bool TrivialT>
+template <int K, int RX, int CB, int DBT, int S, bool TrivialT,
+          Dw1dActivation Activation = Dw1dActivation::None>
 // Size-conditional minBlocksPerSM: strict (1) only for the large CB*DBT=512 (DBF=16) case where
 // the g-loop's reg pressure can hit the SM's per-thread budget (e.g. K=27+,S=2 -> 128 regs ->
 // silent cudaErrorLaunchOutOfResources); permissive (4) everywhere else -- a flat `,1` here was
@@ -499,7 +511,7 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
     __global__ void dw1d_fused_back_f32(const float *__restrict__ x, const float *__restrict__ w,
                                         const float *__restrict__ v, float *__restrict__ dW,
                                         float *__restrict__ dX, int C, int D, int Dout, int Targ,
-                                        long long NLines, int G)
+                                        long long NLines, int G, const float *__restrict__ preactivation = nullptr)
 {
     constexpr int DB = DBT * RX;
     constexpr int JMAX = (K + S - 1) / S;
@@ -535,7 +547,9 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
         for (int s = tx; s < VW; s += blockDim.y)
         {
             const int opos = oposLo + s;
-            sv[s][ch] = (lineValid && opos >= 0 && opos < Dout) ? v[((leadingIdx * Dout + opos) * T + trailingIdx) * C + c] : 0.f;
+            sv[s][ch] = (lineValid && opos >= 0 && opos < Dout)
+                            ? dw1d_load_grad<Activation>(v, preactivation, ((leadingIdx * Dout + opos) * T + trailingIdx) * C + c)
+                            : 0.f;
         }
         __syncthreads(); // RAW for sv (+ dwp zero on g==0); also the WAR barrier for the PREVIOUS g's sv reads
 
@@ -617,9 +631,11 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4))
 }
 
 // ---- launch dispatch (templated on <C,D,RX>, runtime K walk; mirrors dw_1d.cuh) --------
-template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX>
+template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX,
+          Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_fused_back_f32(int k, const float *x, const float *w, const float *v,
-                                    float *dW, float *dX, Dw1dExtents e, cudaStream_t stream = 0)
+                                    float *dW, float *dX, Dw1dExtents e, cudaStream_t stream = 0,
+                                    const float *preactivation = nullptr)
 {
     if constexpr (K <= Khi)
     {
@@ -644,34 +660,34 @@ static void dispatch_fused_back_f32(int k, const float *x, const float *w, const
                 dim3 gs((unsigned)e.lines, (D + DB - 1) / DB, C / CBF);
                 if (e.t == 1)
                 {
-                    cudaFuncSetAttribute(dw1d_fused_back_f32_single<K, RX, CBF, DBF, S, true>,
+                    cudaFuncSetAttribute(dw1d_fused_back_f32_single<K, RX, CBF, DBF, S, true, Activation>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                    dw1d_fused_back_f32_single<K, RX, CBF, DBF, S, true><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                    dw1d_fused_back_f32_single<K, RX, CBF, DBF, S, true, Activation><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, preactivation);
                 }
                 else
                 {
-                    cudaFuncSetAttribute(dw1d_fused_back_f32_single<K, RX, CBF, DBF, S, false>,
+                    cudaFuncSetAttribute(dw1d_fused_back_f32_single<K, RX, CBF, DBF, S, false, Activation>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                    dw1d_fused_back_f32_single<K, RX, CBF, DBF, S, false><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                    dw1d_fused_back_f32_single<K, RX, CBF, DBF, S, false, Activation><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, preactivation);
                 }
                 return;
             }
             dim3 g((unsigned)((e.lines + G - 1) / G), (D + DB - 1) / DB, C / CBF);
             if (e.t == 1)
             {
-                cudaFuncSetAttribute(dw1d_fused_back_f32<K, RX, CBF, DBF, S, true>,
+                cudaFuncSetAttribute(dw1d_fused_back_f32<K, RX, CBF, DBF, S, true, Activation>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_f32<K, RX, CBF, DBF, S, true><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G);
+                dw1d_fused_back_f32<K, RX, CBF, DBF, S, true, Activation><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G, preactivation);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_fused_back_f32<K, RX, CBF, DBF, S, false>,
+                cudaFuncSetAttribute(dw1d_fused_back_f32<K, RX, CBF, DBF, S, false, Activation>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_f32<K, RX, CBF, DBF, S, false><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G);
+                dw1d_fused_back_f32<K, RX, CBF, DBF, S, false, Activation><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G, preactivation);
             }
         }
         else
-            dispatch_fused_back_f32<C, DBF, S, K + 1, Khi>(k, x, w, v, dW, dX, e, stream);
+            dispatch_fused_back_f32<C, DBF, S, K + 1, Khi, Activation>(k, x, w, v, dW, dX, e, stream, preactivation);
     }
 }
 
@@ -748,6 +764,61 @@ static inline void dw1d_fused_slab(int c, const int *spatial, int rank, int sw, 
         pass(spMid, Dw1dAxis::H, sh, nb, (const E *)mid, w_h, out + (size_t)s * p.out);
     }
     cudaFreeAsync(mid, stream);
+}
+
+template <int SB, Dw1dActivation Activation, class E, class PassFn>
+static inline void dw1d_fused_slab_activated(int c, const int *spatial, int rank, int sw, int sh,
+                                             const E *x, const E *w_w, const E *w_h, E *out,
+                                             E *preactivation, int N, cudaStream_t stream, PassFn &&pass)
+{
+    auto axis_pass = [&](const int *s2, Dw1dAxis axis, int stride, int nb,
+                         const E *src, const E *wts, E *dst)
+    {
+        if (axis == Dw1dAxis::W)
+            pass(s2, axis, stride, nb, src, wts, dst, static_cast<E *>(nullptr),
+                 Dw1dActivationTag<Dw1dActivation::None>{});
+        else
+        {
+            E *saved = nullptr;
+            if constexpr (Activation != Dw1dActivation::None)
+                saved = preactivation ? preactivation + (dst - out) : nullptr;
+            pass(s2, axis, stride, nb, src, wts, dst, saved, Dw1dActivationTag<Activation>{});
+        }
+    };
+    dw1d_fused_slab<SB>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, axis_pass);
+}
+
+template <int SB, Dw1dActivation Activation, class E, class PassFn, class BackFn>
+static inline void dw1d_fused_back_slab_activated(int c, const int *spatial, int rank, int sw, int sh,
+                                                  const E *x, const E *w_w, const E *w_h,
+                                                  const E *dout, const E *preactivation, E *dx,
+                                                  float *dw_w, float *dw_h, int k, int N,
+                                                  cudaStream_t stream, PassFn &&pass, BackFn &&back)
+{
+    const Dw1dFusedPlanes p = dw1d_fused_planes(c, spatial, rank, sw, sh, N);
+    const int spIn[2] = {p.H, p.W};
+    const int spMid[2] = {p.H, p.Wout};
+    E *mid = nullptr, *dmid = nullptr;
+    cudaMallocAsync(&mid, (size_t)SB * p.mid * sizeof(E), stream);
+    cudaMallocAsync(&dmid, (size_t)SB * p.mid * sizeof(E), stream);
+    cudaMemsetAsync(dw_w, 0, (size_t)k * c * sizeof(float), stream);
+    cudaMemsetAsync(dw_h, 0, (size_t)k * c * sizeof(float), stream);
+    for (long long slab = 0; slab < p.Neff; slab += SB)
+    {
+        const int nb = (int)((p.Neff - slab < SB) ? p.Neff - slab : SB);
+        const E *saved = nullptr;
+        if constexpr (Activation != Dw1dActivation::None)
+            saved = preactivation + (size_t)slab * p.out;
+        pass(spIn, Dw1dAxis::W, sw, nb, x + (size_t)slab * p.in, w_w, mid,
+             static_cast<E *>(nullptr), Dw1dActivationTag<Dw1dActivation::None>{});
+        back(spMid, Dw1dAxis::H, sh, nb, mid, w_h, dout + (size_t)slab * p.out,
+             dmid, dw_h, saved, Dw1dActivationTag<Activation>{});
+        back(spIn, Dw1dAxis::W, sw, nb, x + (size_t)slab * p.in, w_w, dmid,
+             dx + (size_t)slab * p.in, dw_w, static_cast<const E *>(nullptr),
+             Dw1dActivationTag<Dw1dActivation::None>{});
+    }
+    cudaFreeAsync(mid, stream);
+    cudaFreeAsync(dmid, stream);
 }
 
 // Deployed f32 entry: drives the slab loop through the slice routers. `spatial`/`rank` carry the
@@ -890,9 +961,11 @@ static inline void dispatch_fused_wh_h2(int c, const int *spatial, int rank, int
         dw1d_fused_slab<2>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
 }
 
-template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E>
+template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E,
+          Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_fused_back_h2(int k, const E *x, const E *w, const E *v,
-                                   float *dW, E *dX, Dw1dExtents e, cudaStream_t stream = 0)
+                                   float *dW, E *dX, Dw1dExtents e, cudaStream_t stream = 0,
+                                   const E *preactivation = nullptr)
 {
     if constexpr (K <= Khi)
     {
@@ -914,34 +987,34 @@ static void dispatch_fused_back_h2(int k, const E *x, const E *w, const E *v,
                 dim3 gs((unsigned)e.lines, (D + DB - 1) / DB, (C / 2) / CBH);
                 if (e.t == 1)
                 {
-                    cudaFuncSetAttribute(dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, true, E>,
+                    cudaFuncSetAttribute(dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, true, E, Activation>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                    dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, true, E><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                    dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, true, E, Activation><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, preactivation);
                 }
                 else
                 {
-                    cudaFuncSetAttribute(dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, false, E>,
+                    cudaFuncSetAttribute(dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, false, E, Activation>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                    dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, false, E><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t);
+                    dw1d_fused_back_h2_single<K, RX, CBH, DBF, S, false, E, Activation><<<gs, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, preactivation);
                 }
                 return;
             }
             dim3 g((unsigned)((e.lines + G - 1) / G), (D + DB - 1) / DB, (C / 2) / CBH);
             if (e.t == 1)
             {
-                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, S, true, E>,
+                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, S, true, E, Activation>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_h2<K, RX, CBH, DBF, S, true, E><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G);
+                dw1d_fused_back_h2<K, RX, CBH, DBF, S, true, E, Activation><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G, preactivation);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, S, false, E>,
+                cudaFuncSetAttribute(dw1d_fused_back_h2<K, RX, CBH, DBF, S, false, E, Activation>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-                dw1d_fused_back_h2<K, RX, CBH, DBF, S, false, E><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G);
+                dw1d_fused_back_h2<K, RX, CBH, DBF, S, false, E, Activation><<<g, b, smem, stream>>>(x, w, v, dW, dX, C, D, Dout, e.t, e.lines, G, preactivation);
             }
         }
         else
-            dispatch_fused_back_h2<C, DBF, S, K + 1, Khi>(k, x, w, v, dW, dX, e, stream);
+            dispatch_fused_back_h2<C, DBF, S, K + 1, Khi, E, Activation>(k, x, w, v, dW, dX, e, stream, preactivation);
     }
 }
 

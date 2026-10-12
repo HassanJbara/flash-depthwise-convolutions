@@ -74,6 +74,116 @@ static __global__ void dw1d_cast_f32_to(const float *__restrict__ src, E *__rest
         dst[i] = Dw1dPair<E>::from_f(src[i]);
 }
 
+enum class Dw1dActivation
+{
+    None,
+    Relu,
+    Silu,
+};
+
+template <Dw1dActivation Activation>
+struct Dw1dActivationTag
+{
+    static constexpr Dw1dActivation value = Activation;
+};
+
+template <Dw1dActivation Activation>
+static __device__ __forceinline__ float dw1d_activate(float value)
+{
+    if constexpr (Activation == Dw1dActivation::Relu)
+        return value <= 0.f ? 0.f : value;
+    else if constexpr (Activation == Dw1dActivation::Silu)
+        return value / (1.f + expf(-value));
+    else
+        return value;
+}
+
+template <Dw1dActivation Activation>
+static __device__ __forceinline__ float dw1d_activation_grad(float value, float grad)
+{
+    if constexpr (Activation == Dw1dActivation::Relu)
+        return value <= 0.f ? 0.f : grad;
+    else if constexpr (Activation == Dw1dActivation::Silu)
+    {
+        const float sigmoid = 1.f / (1.f + expf(-value));
+        return grad * sigmoid * (1.f + value * (1.f - sigmoid));
+    }
+    else
+        return grad;
+}
+
+template <Dw1dActivation Activation>
+static __device__ __forceinline__ float dw1d_load_grad(const float *grad, const float *preactivation,
+                                                       long long index)
+{
+    if constexpr (Activation == Dw1dActivation::None)
+        return grad[index];
+    else
+        return dw1d_activation_grad<Activation>(preactivation[index], grad[index]);
+}
+
+template <Dw1dActivation Activation, typename E>
+static __device__ __forceinline__ E dw1d_load_grad(const E *grad, const E *preactivation, long long index)
+{
+    if constexpr (Activation == Dw1dActivation::None)
+        return grad[index];
+    else if constexpr (Activation == Dw1dActivation::Relu)
+        return Dw1dPair<E>::to_f(preactivation[index]) <= 0.f ? Dw1dPair<E>::from_f(0.f) : grad[index];
+    else
+        return Dw1dPair<E>::from_f(dw1d_activation_grad<Activation>(Dw1dPair<E>::to_f(preactivation[index]),
+                                                                   Dw1dPair<E>::to_f(grad[index])));
+}
+
+template <Dw1dActivation Activation, typename E>
+static __device__ __forceinline__ typename Dw1dPair<E>::P dw1d_load_grad_pair(
+    const typename Dw1dPair<E>::P *grad, const E *preactivation, long long index)
+{
+    using Tr = Dw1dPair<E>;
+    if constexpr (Activation == Dw1dActivation::None)
+        return grad[index];
+    else if constexpr (Activation == Dw1dActivation::Relu)
+    {
+        const auto *saved = reinterpret_cast<const typename Tr::P *>(preactivation);
+        const float2 value = Tr::to_f2(saved[index]);
+        auto result = grad[index];
+        if (value.x <= 0.f)
+            result.x = Tr::from_f(0.f);
+        if (value.y <= 0.f)
+            result.y = Tr::from_f(0.f);
+        return result;
+    }
+    else
+    {
+        const auto *saved = reinterpret_cast<const typename Tr::P *>(preactivation);
+        const float2 value = Tr::to_f2(saved[index]);
+        const float2 upstream = Tr::to_f2(grad[index]);
+        return Tr::from_f2(make_float2(dw1d_activation_grad<Activation>(value.x, upstream.x),
+                                      dw1d_activation_grad<Activation>(value.y, upstream.y)));
+    }
+}
+
+template <Dw1dActivation Activation, typename E>
+static __device__ __forceinline__ E dw1d_activate_scalar(float accumulator, E *preactivation, long long index)
+{
+    using Tr = Dw1dPair<E>;
+    const E value = Tr::from_f(accumulator);
+    if (preactivation)
+        preactivation[index] = value;
+    return Tr::from_f(dw1d_activate<Activation>(Tr::to_f(value)));
+}
+
+template <Dw1dActivation Activation, typename E>
+static __device__ __forceinline__ typename Dw1dPair<E>::P dw1d_activate_pair(
+    float2 accumulator, E *preactivation, long long index)
+{
+    using Tr = Dw1dPair<E>;
+    const auto value = Tr::from_f2(accumulator);
+    if (preactivation)
+        reinterpret_cast<typename Tr::P *>(preactivation)[index] = value;
+    const float2 rounded = Tr::to_f2(value);
+    return Tr::from_f2(make_float2(dw1d_activate<Activation>(rounded.x), dw1d_activate<Activation>(rounded.y)));
+}
+
 constexpr int dw1d_cbf(int C) { return (C < CT) ? C : CT; }             // channels/block, f32
 constexpr int dw1d_cbh(int C) { return ((C / 2) < CT) ? (C / 2) : CT; } // half2-channels/block, h2
 // working-axis tile count (blockDim.y). Clamped to >=1 so tiny D (D<RX) still launches one tile

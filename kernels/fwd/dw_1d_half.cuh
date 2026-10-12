@@ -43,10 +43,12 @@ __device__ __forceinline__ void pipe_load_h2(typename Dw1dPair<E>::P *dst, const
     __pipeline_commit();
 }
 
-template <int K, int RX, int G, int DBT, int S, bool TrivialT, typename E, bool Causal = false>
+template <int K, int RX, int G, int DBT, int S, bool TrivialT, typename E, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None>
 __global__ void __launch_bounds__(CT * (128 / RX))
     dw1d_smem_pipe_h2(const E *__restrict__ x, const E *__restrict__ w,
-                      E *__restrict__ out, int C, int D, int Dout, int NLines, int Targ)
+                      E *__restrict__ out, int C, int D, int Dout, int NLines, int Targ,
+                      E *__restrict__ preactivation = nullptr)
 {
     using Tr = Dw1dPair<E>;
     using P = typename Tr::P;
@@ -121,15 +123,25 @@ __global__ void __launch_bounds__(CT * (128 / RX))
             // Skip lines past NLines (odd NLines vs G) and the partial trailing tile (Dout not a
             // multiple of DBT*RX); warp-uniform (workingIdx depends only on block/tile indices).
             if (line < NLines && workingIdx < Dout)
-                out2[((leadingIdx * (long long)Dout + workingIdx) * T + trailingIdx) * Ch + c] = Tr::from_f2(acc[rx]);
+            {
+                if constexpr (Activation == Dw1dActivation::None)
+                    out2[((leadingIdx * (long long)Dout + workingIdx) * T + trailingIdx) * Ch + c] = Tr::from_f2(acc[rx]);
+                else
+                {
+                    const long long index = ((leadingIdx * (long long)Dout + workingIdx) * T + trailingIdx) * Ch + c;
+                    out2[index] = dw1d_activate_pair<Activation, E>(acc[rx], preactivation, index);
+                }
+            }
         }
         __syncthreads();
     }
 }
 
-template <int S, bool TrivialT, typename E, bool Causal = false>
+template <int S, bool TrivialT, typename E, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None>
 __global__ void dw1d_scalar_c3(const E *__restrict__ x, const E *__restrict__ w,
-                               E *__restrict__ out, int K, int D, int Dout, int Targ)
+                               E *__restrict__ out, int K, int D, int Dout, int Targ,
+                               E *__restrict__ preactivation = nullptr)
 {
     constexpr int RX = S <= 2 ? RXV : 4;
     extern __shared__ float sm[];
@@ -172,7 +184,15 @@ __global__ void dw1d_scalar_c3(const E *__restrict__ x, const E *__restrict__ w,
     {
         const int workingIdx = workingStart + o0 + rx;
         if (workingIdx < Dout)
-            out[baseOut + (long long)workingIdx * strideIn] = Dw1dPair<E>::from_f(acc[rx]);
+        {
+            if constexpr (Activation == Dw1dActivation::None)
+                out[baseOut + (long long)workingIdx * strideIn] = Dw1dPair<E>::from_f(acc[rx]);
+            else
+            {
+                const long long index = baseOut + (long long)workingIdx * strideIn;
+                out[index] = dw1d_activate_scalar<Activation, E>(acc[rx], preactivation, index);
+            }
+        }
     }
 }
 
@@ -180,9 +200,9 @@ __global__ void dw1d_scalar_c3(const E *__restrict__ x, const E *__restrict__ w,
 // grid.x carries the folded non-working-dim count (N*D*D can exceed the 65535 grid.y/z cap);
 // grid.z carries the channel-group count.
 
-template <int S, typename E, bool Causal = false>
+template <int S, typename E, bool Causal = false, Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_smem_scalar_c3(int k, const E *x, const E *w, E *o, Dw1dExtents e,
-                                    cudaStream_t stream)
+                                    cudaStream_t stream, E *preactivation = nullptr)
 {
     constexpr int RX = dw1d_rx_for_s(S);
     const int dbf = dw1d_dbf(e.dout, RX);
@@ -192,14 +212,15 @@ static void dispatch_smem_scalar_c3(int k, const E *x, const E *w, E *o, Dw1dExt
     dim3 block(3, dbf);
     const size_t smem = (size_t)sw * 3 * sizeof(float);
     if (e.t == 1)
-        dw1d_scalar_c3<S, true, E, Causal><<<grid, block, smem, stream>>>(x, w, o, k, e.dwork, e.dout, e.t);
+        dw1d_scalar_c3<S, true, E, Causal, Activation><<<grid, block, smem, stream>>>(x, w, o, k, e.dwork, e.dout, e.t, preactivation);
     else
-        dw1d_scalar_c3<S, false, E, Causal><<<grid, block, smem, stream>>>(x, w, o, k, e.dwork, e.dout, e.t);
+        dw1d_scalar_c3<S, false, E, Causal, Activation><<<grid, block, smem, stream>>>(x, w, o, k, e.dwork, e.dout, e.t, preactivation);
 }
 
-template <int C, int DBF, int S, int G = GVAL, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E, bool Causal = false>
+template <int C, int DBF, int S, int G = GVAL, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_smem_pipe_h2_dbf(int k, const E *x, const E *w, E *o, Dw1dExtents e,
-                                      cudaStream_t stream = 0)
+                                      cudaStream_t stream = 0, E *preactivation = nullptr)
 {
     if constexpr (K <= Khi)
     {
@@ -216,20 +237,20 @@ static void dispatch_smem_pipe_h2_dbf(int k, const E *x, const E *w, E *o, Dw1dE
 
             if (e.t == 1)
             {
-                cudaFuncSetAttribute(dw1d_smem_pipe_h2<K, RX, G, DBF, S, true, E, Causal>,
+                cudaFuncSetAttribute(dw1d_smem_pipe_h2<K, RX, G, DBF, S, true, E, Causal, Activation>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_ph);
-                dw1d_smem_pipe_h2<K, RX, G, DBF, S, true, E, Causal><<<g, b, smem_ph, stream>>>(x, w, o, C, e.dwork, e.dout, NLines, e.t);
+                dw1d_smem_pipe_h2<K, RX, G, DBF, S, true, E, Causal, Activation><<<g, b, smem_ph, stream>>>(x, w, o, C, e.dwork, e.dout, NLines, e.t, preactivation);
             }
             else
             {
-                cudaFuncSetAttribute(dw1d_smem_pipe_h2<K, RX, G, DBF, S, false, E, Causal>,
+                cudaFuncSetAttribute(dw1d_smem_pipe_h2<K, RX, G, DBF, S, false, E, Causal, Activation>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_ph);
-                dw1d_smem_pipe_h2<K, RX, G, DBF, S, false, E, Causal><<<g, b, smem_ph, stream>>>(x, w, o, C, e.dwork, e.dout, NLines, e.t);
+                dw1d_smem_pipe_h2<K, RX, G, DBF, S, false, E, Causal, Activation><<<g, b, smem_ph, stream>>>(x, w, o, C, e.dwork, e.dout, NLines, e.t, preactivation);
             }
         }
         else
         {
-            dispatch_smem_pipe_h2_dbf<C, DBF, S, G, K + 1, Khi, E, Causal>(k, x, w, o, e, stream);
+            dispatch_smem_pipe_h2_dbf<C, DBF, S, G, K + 1, Khi, E, Causal, Activation>(k, x, w, o, e, stream, preactivation);
         }
     }
 }
