@@ -33,10 +33,18 @@ s_values = [
 dtypes = [
     t for t in os.environ.get("DW1D_DTYPES", "f32 fp16 bf16").replace(",", " ").split()
 ]
+activations = [
+    t for t in os.environ.get("DW1D_ACTIVATIONS", "none").replace(",", " ").split()
+]
 gen_slices.main(
-    k_min=k_min, k_max=k_max, c_step=c_step, c_max=c_max,
-    s_values=s_values, k_bucket_size=k_bucket_size,
+    k_min=k_min,
+    k_max=k_max,
+    c_step=c_step,
+    c_max=c_max,
+    s_values=s_values,
+    k_bucket_size=k_bucket_size,
     dtypes=dtypes,
+    activations=activations,
 )
 
 sources = ["csrc/dw_1d_ext.cu"] + sorted(

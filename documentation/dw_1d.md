@@ -29,9 +29,47 @@ state-saving FP16 runs could be about 2% slower. This did not justify changing t
 precision contract, so forward rounding and compact saved/shared buffers remain.
 These are narrow probe results, not a general performance claim.
 
-These are kernel/header interfaces only. The generated slice routers, extension
-operators, Python functions, and modules still select `None`; activated public API
-integration is deferred. Transposed activation is not included.
+Generated activation slices and routers are opt-in. Extension operators, Python
+functions, and modules still select `None`; activated public API integration is
+deferred. Transposed activation is not included.
+
+### Activation slice generation
+
+`gen_slices.py --activations relu silu` adds activation-specific translation units
+for every enabled forward and backward family, including causal and BF16 twins.
+`None` is always generated; the default remains the original 912 no-activation
+slices. Enabling one or both activations doubles or triples that count without
+combining their kernel instantiations into one translation unit.
+
+Use narrow K/channel/stride selections while iterating:
+
+```sh
+python gen_slices.py --k-min 4 --k-max 4 --c-max 32 --s-values 1 --dtypes f32 --activations relu silu
+```
+
+The CLI also reads `DW1D_ACTIVATIONS` (default `none`); `setup.py` passes the same
+build filter to generation. `make slices ACTIVATIONS="relu silu"` selects it through
+Make. Regeneration replaces the generated source set, so restore the normal build
+configuration before compiling workloads outside a narrow probe.
+
+Activated router names insert `_relu` or `_silu` before `_mt`, for example
+`dispatch_smem_f32_relu_mt` and `dispatch_dX_h2_causal_silu_mt`. Their final argument
+is `preactivation`: mutable and optional in forward, const and required in backward.
+Activated backward routers reject null saved state before launching kernels. The
+original router signatures and no-activation slice sources are unchanged.
+`DW1D_ACTIVATIONS_RELU` / `DW1D_ACTIVATIONS_SILU` in the generated configuration
+header identify the enabled families for subsequent extension integration.
+
+Generator tests stay CPU-only by default. Three opt-in end-to-end router probes
+compile only K=4, C<=32, one stride, and one tile in isolated temporary trees:
+
+```sh
+DW1D_TEST_CUDA_SLICES=1 python -m pytest tests/test_gen_slices.py -q -k generated_slice_cuda
+```
+
+Set `DW1D_TEST_CUDA_ARCH` for a GPU other than `sm_89`. These probes check all
+activation modes, saved-state and inference forward, and both gradients without
+building or replacing the PyTorch extension.
 
 The standalone probe pins K, C, stride, tile size, and kernel family rather than
 compiling the complete dispatch tree:

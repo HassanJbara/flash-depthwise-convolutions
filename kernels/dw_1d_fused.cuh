@@ -104,8 +104,8 @@ __global__ void dw1d_fused_back_f32_single(const float *__restrict__ x, const fl
     {
         const int opos = oposLo + s;
         sv[s][ch] = (opos >= 0 && opos < Dout)
-                ? dw1d_load_grad<Activation>(v, preactivation, ((leadingIdx * Dout + opos) * T + trailingIdx) * C + c)
-                : 0.f;
+                        ? dw1d_load_grad<Activation>(v, preactivation, ((leadingIdx * Dout + opos) * T + trailingIdx) * C + c)
+                        : 0.f;
     }
     for (int s = tx; s < K; s += blockDim.y)
         dwp[s][ch] = 0.f;
@@ -236,8 +236,8 @@ __global__ void dw1d_fused_back_h2_single(const E *__restrict__ x, const E *__re
     {
         const int opos = oposLo + s;
         sv[s][ch] = (opos >= 0 && opos < Dout)
-                ? dw1d_load_grad_pair<Activation, E>(v2, preactivation, ((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c)
-                : Tr::zero();
+                        ? dw1d_load_grad_pair<Activation, E>(v2, preactivation, ((leadingIdx * Dout + opos) * T + trailingIdx) * Ch + c)
+                        : Tr::zero();
     }
     for (int s = tx; s < K; s += blockDim.y)
     {
@@ -695,28 +695,32 @@ static void dispatch_fused_back_f32(int k, const float *x, const float *w, const
 // D is NOT a template parameter (that would need ~126 instantiations); instead walk the
 // per-block tile count DBF = dw1d_dbf(Dout, RX) in [1, TX] and pass D as a runtime arg, exactly
 // like the forward dispatch_smem_f32_c. grid.y is ceil-divided so any D is covered.
-template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX>
+template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX,
+          Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_fused_back_f32_c(int dbf, int k, const float *x, const float *w, const float *v,
-                                      float *dW, float *dX, Dw1dExtents e, cudaStream_t stream = 0)
+                                      float *dW, float *dX, Dw1dExtents e, cudaStream_t stream = 0,
+                                      const float *preactivation = nullptr)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_fused_back_f32<C, DBF, S, Klo, Khi>(k, x, w, v, dW, dX, e, stream);
+            dispatch_fused_back_f32<C, DBF, S, Klo, Khi, Activation>(k, x, w, v, dW, dX, e, stream, preactivation);
         else
-            dispatch_fused_back_f32_c<C, Klo, Khi, S, DBF + 1, DBFhi>(dbf, k, x, w, v, dW, dX, e, stream);
+            dispatch_fused_back_f32_c<C, Klo, Khi, S, DBF + 1, DBFhi, Activation>(dbf, k, x, w, v, dW, dX, e, stream, preactivation);
     }
 }
 
 // Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
-template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX>
+template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX,
+          Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_fused_back_f32_cwalk(int c, int k, const float *x, const float *w, const float *v,
-                                          float *dW, float *dX, Dw1dExtents e, cudaStream_t stream)
+                                          float *dW, float *dX, Dw1dExtents e, cudaStream_t stream,
+                                          const float *preactivation = nullptr)
 {
     if (c == 3)
     {
         const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
-        dispatch_fused_back_f32_c<3, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream);
+        dispatch_fused_back_f32_c<3, Klo, Khi, S, 1, TX, Activation>(dbf, k, x, w, v, dW, dX, e, stream, preactivation);
         return;
     }
     if constexpr (C <= Chi)
@@ -727,10 +731,10 @@ static void dispatch_fused_back_f32_cwalk(int c, int k, const float *x, const fl
             // off e.dwork (was e.dout, which under stride inflated grid.y by ~S x).
             // A100 policy: cap DBF at 8 for K <= DW1D_BACK_DBF8_KMAX (dw1d_back_dbf_for).
             const int dbf = dw1d_back_dbf_for(e.dwork, dw1d_rx_for_s(S), k);
-            dispatch_fused_back_f32_c<C, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream);
+            dispatch_fused_back_f32_c<C, Klo, Khi, S, 1, TX, Activation>(dbf, k, x, w, v, dW, dX, e, stream, preactivation);
         }
         else
-            dispatch_fused_back_f32_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi>(c, k, x, w, v, dW, dX, e, stream);
+            dispatch_fused_back_f32_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi, Activation>(c, k, x, w, v, dW, dX, e, stream, preactivation);
     }
 }
 
@@ -1019,27 +1023,31 @@ static void dispatch_fused_back_h2(int k, const E *x, const E *w, const E *v,
 }
 
 // -- fused (dX + dW in one pass) -- (walk DBF, D runtime; mirrors the f32 backward side)
-template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, typename E>
+template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, typename E,
+          Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_fused_back_h2_c(int dbf, int k, const E *x, const E *w, const E *v,
-                                     float *dW, E *dX, Dw1dExtents e, cudaStream_t stream = 0)
+                                     float *dW, E *dX, Dw1dExtents e, cudaStream_t stream = 0,
+                                     const E *preactivation = nullptr)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_fused_back_h2<C, DBF, S, Klo, Khi>(k, x, w, v, dW, dX, e, stream);
+            dispatch_fused_back_h2<C, DBF, S, Klo, Khi, E, Activation>(k, x, w, v, dW, dX, e, stream, preactivation);
         else
-            dispatch_fused_back_h2_c<C, Klo, Khi, S, DBF + 1, DBFhi>(dbf, k, x, w, v, dW, dX, e, stream);
+            dispatch_fused_back_h2_c<C, Klo, Khi, S, DBF + 1, DBFhi, E, Activation>(dbf, k, x, w, v, dW, dX, e, stream, preactivation);
     }
 }
 
 // Walk C in 32-steps for a fixed (template) S; computes dbf from the S-derived RX and Dout.
-template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E>
+template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, typename E,
+          Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_fused_back_h2_cwalk(int c, int k, const E *x, const E *w, const E *v,
-                                         float *dW, E *dX, Dw1dExtents e, cudaStream_t stream)
+                                         float *dW, E *dX, Dw1dExtents e, cudaStream_t stream,
+                                         const E *preactivation = nullptr)
 {
     if (c == 3)
     {
-        dispatch_back_scalar_c3<S, true, true>(k, x, w, v, dW, dX, e, stream);
+        dispatch_back_scalar_c3<S, true, true, false, E, Activation>(k, x, w, v, dW, dX, e, stream, preactivation);
         return;
     }
     if constexpr (C <= Chi)
@@ -1047,9 +1055,9 @@ static void dispatch_fused_back_h2_cwalk(int c, int k, const E *x, const E *w, c
         if (c == C)
         {
             const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
-            dispatch_fused_back_h2_c<C, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream);
+            dispatch_fused_back_h2_c<C, Klo, Khi, S, 1, TX, E, Activation>(dbf, k, x, w, v, dW, dX, e, stream, preactivation);
         }
         else
-            dispatch_fused_back_h2_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi>(c, k, x, w, v, dW, dX, e, stream);
+            dispatch_fused_back_h2_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi, E, Activation>(c, k, x, w, v, dW, dX, e, stream, preactivation);
     }
 }

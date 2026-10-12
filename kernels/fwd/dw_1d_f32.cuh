@@ -155,28 +155,30 @@ static void dispatch_smem_f32_dbf(int k, const float *x, const float *w, float *
 }
 
 // Walk DBF in [1, TX]; the runtime dbf = dw1d_dbf(dout, dw1d_rx_for_s(S)) selects the specialization.
-template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, bool Causal = false>
+template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_smem_f32_c(int dbf, int k, const float *x, const float *w, float *o, Dw1dExtents e,
-                                cudaStream_t stream = 0)
+                                cudaStream_t stream = 0, float *preactivation = nullptr)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_smem_f32_dbf<C, DBF, S, Klo, Khi, Causal>(k, x, w, o, e, stream);
+            dispatch_smem_f32_dbf<C, DBF, S, Klo, Khi, Causal, Activation>(k, x, w, o, e, stream, preactivation);
         else
-            dispatch_smem_f32_c<C, Klo, Khi, S, DBF + 1, DBFhi, Causal>(dbf, k, x, w, o, e, stream);
+            dispatch_smem_f32_c<C, Klo, Khi, S, DBF + 1, DBFhi, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation);
     }
 }
 
 // Select C=3 or walk C in 32-steps for a fixed (template) S.
-template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, bool Causal = false>
+template <int Klo, int Khi, int S, int C = DW1D_C_STEP, int Chi = DW1D_C_MAX, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_smem_f32_cwalk(int c, int k, const float *x, const float *w, float *o,
-                                    Dw1dExtents e, cudaStream_t stream)
+                                    Dw1dExtents e, cudaStream_t stream, float *preactivation = nullptr)
 {
     if (c == 3)
     {
         const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
-        dispatch_smem_f32_c<3, Klo, Khi, S, 1, TX, Causal>(dbf, k, x, w, o, e, stream);
+        dispatch_smem_f32_c<3, Klo, Khi, S, 1, TX, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation);
         return;
     }
     if constexpr (C <= Chi)
@@ -184,9 +186,9 @@ static void dispatch_smem_f32_cwalk(int c, int k, const float *x, const float *w
         if (c == C)
         {
             const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
-            dispatch_smem_f32_c<C, Klo, Khi, S, 1, TX, Causal>(dbf, k, x, w, o, e, stream);
+            dispatch_smem_f32_c<C, Klo, Khi, S, 1, TX, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation);
         }
         else
-            dispatch_smem_f32_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi, Causal>(c, k, x, w, o, e, stream);
+            dispatch_smem_f32_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi, Causal, Activation>(c, k, x, w, o, e, stream, preactivation);
     }
 }

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import argparse
 import pathlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 ROOT = pathlib.Path(__file__).resolve().parent
 SLICES_DIR = ROOT / "slices"
@@ -75,6 +75,7 @@ class Family:
     params: list[tuple[str, str]]  # (type, name) tensor params, in call order
     mt_name: str  # dispatch_*_mt function name
     s_values: tuple[int, ...] | None = None
+    activation: str = "none"
 
 
 FAMILIES = [
@@ -293,6 +294,55 @@ def _parse_dtypes(raw: str) -> list[str]:
             dtypes.append(t)
     return dtypes
 
+
+def _parse_activations(raw: str) -> list[str]:
+    activations = ["none"]
+    for activation in raw.replace(",", " ").split():
+        if activation not in ("none", "relu", "silu"):
+            raise ValueError(f"DW1D_ACTIVATIONS: unknown activation {activation!r} (want none relu silu)")
+        if activation not in activations:
+            activations.append(activation)
+    return activations
+
+
+def _activation_families(families: list[Family], activations: list[str]) -> list[Family]:
+    expanded = list(families)
+    for activation in activations:
+        if activation == "none":
+            continue
+        for fam in families:
+            prefix, dtype = fam.key.rsplit("_", 1)
+            extra = list(fam.cwalk_extra)
+            if "DW1D_C_STEP" not in extra:
+                extra.extend(["DW1D_C_STEP", "DW1D_C_MAX"])
+                if not fam.key.startswith("back_fused_"):
+                    extra.append("false")
+            if dtype in ("h2", "bf16"):
+                extra.append("half" if dtype == "h2" else "__nv_bfloat16")
+            extra.append(f"Dw1dActivation::{activation.capitalize()}")
+            expanded.append(replace(
+                fam,
+                key=f"{prefix}_{activation}_{dtype}",
+                file_prefix=f"{fam.file_prefix}_{activation}",
+                func_prefix=f"{fam.func_prefix}_{activation}",
+                mt_name=f"{fam.mt_name.removesuffix('_mt')}_{activation}_mt",
+                cwalk_extra=extra,
+                activation=activation,
+            ))
+    return expanded
+
+
+def state_decl(fam: Family, default: bool = False) -> str:
+    if fam.activation == "none":
+        return ""
+    element = fam.params[0][0].removeprefix("const ").strip().removesuffix("*").strip()
+    qualifier = "const " if fam.key.startswith("back_") else ""
+    return f", {qualifier}{element} *preactivation" + (" = nullptr" if default else "")
+
+
+def state_arg(fam: Family) -> str:
+    return ", preactivation" if fam.activation != "none" else ""
+
 FWD_KEYS = {
     "fwd_f32",
     "fwd_causal_f32",
@@ -325,7 +375,8 @@ def write_if_changed(path: pathlib.Path, content: str) -> None:
 
 
 def gen_config_header(
-    config: BuildConfig, dtypes: list[str], out_name: str = "dw_1d_config.gen.cuh"
+    config: BuildConfig, dtypes: list[str], out_name: str = "dw_1d_config.gen.cuh",
+    activations: list[str] | None = None,
 ) -> pathlib.Path:
     content = (
         BANNER
@@ -339,15 +390,17 @@ def gen_config_header(
         + f"#define DW1D_DTYPES_F32 {1 if 'f32' in dtypes else 0}\n"
         + f"#define DW1D_DTYPES_FP16 {1 if 'fp16' in dtypes else 0}\n"
         + f"#define DW1D_DTYPES_BF16 {1 if 'bf16' in dtypes else 0}\n"
+        + f"#define DW1D_ACTIVATIONS_RELU {1 if activations and 'relu' in activations else 0}\n"
+        + f"#define DW1D_ACTIVATIONS_SILU {1 if activations and 'silu' in activations else 0}\n"
     )
     path = KERNELS_DIR / out_name
     write_if_changed(path, content)
     return path
 
 
-def gen_slice_files(config: BuildConfig) -> list[pathlib.Path]:
+def gen_slice_files(config: BuildConfig, families: list[Family] | None = None) -> list[pathlib.Path]:
     written = []
-    for fam in FAMILIES:
+    for fam in FAMILIES if families is None else families:
         for s in config.s_values:
             if fam.s_values is not None and s not in fam.s_values:
                 continue
@@ -359,9 +412,9 @@ def gen_slice_files(config: BuildConfig) -> list[pathlib.Path]:
                     + f"// {fam.key}: K in [{klo}, {khi}], stride S={s}.\n"
                     + f'#include "{fam.header}"\n\n'
                     + f"void {fn}(int c, Dw1dExtents e, int k, {param_decl_list(fam)}, "
-                    + "cudaStream_t stream)\n"
+                    + f"cudaStream_t stream{state_decl(fam)})\n"
                     + "{\n"
-                    + f"    {fam.cwalk}<{targs}>(c, k, {param_name_list(fam)}, e, stream);\n"
+                    + f"    {fam.cwalk}<{targs}>(c, k, {param_name_list(fam)}, e, stream{state_arg(fam)});\n"
                     + "}\n"
                 )
                 path = SLICES_DIR / slice_file_name(fam, s, bucket)
@@ -391,7 +444,7 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
                 fn = slice_fn_name(fam, s, bucket)
                 lines.append(
                     f"void {fn}(int c, Dw1dExtents e, int k, {param_decl_list(fam)}, "
-                    f"cudaStream_t stream);\n"
+                    f"cudaStream_t stream{state_decl(fam)});\n"
                 )
         lines.append("\n")
 
@@ -401,9 +454,14 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
         )
         lines.append(
             f"static inline void {fam.mt_name}({arg_decls}, cudaStream_t stream = 0,\n"
-            f"                                {' ' * (len(fam.mt_name) - 8)}Dw1dAxis axis = Dw1dAxis::W, int s = 1)\n"
+            f"                                {' ' * (len(fam.mt_name) - 8)}Dw1dAxis axis = Dw1dAxis::W, int s = 1{state_decl(fam, default=True)})\n"
             "{\n"
         )
+        if fam.activation != "none" and fam.key.startswith("back_"):
+            lines.append(
+                "    if (!preactivation)\n"
+                '        throw std::invalid_argument("activated backward requires preactivation");\n'
+            )
         lines.append(
             "    const Dw1dExtents e = dw1d_extents(spatial, rank, (int)axis, s, N);\n"
         )
@@ -418,7 +476,7 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
                 kbranch = "if" if j == 0 else "else if"
                 fn = slice_fn_name(fam, s, bucket)
                 lines.append(
-                    f"        {kbranch} (k <= {khi})\n            {fn}(c, e, k, {param_name_list(fam)}, stream);\n"
+                    f"        {kbranch} (k <= {khi})\n            {fn}(c, e, k, {param_name_list(fam)}, stream{state_arg(fam)});\n"
                 )
             lines.append("    }\n")
         lines.append(
@@ -484,6 +542,10 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Subset of: f32 fp16 bf16 (default all). Also via the DW1D_DTYPES env var.",
     )
+    parser.add_argument(
+        "--activations", nargs="+", default=None,
+        help="Additional activation slices: relu silu (default none). None is always included. Also via DW1D_ACTIVATIONS.",
+    )
     return parser.parse_args()
 
 
@@ -495,11 +557,13 @@ def main(
     s_values: list[int] | None = None,
     k_bucket_size: int = 8,
     dtypes: list[str] | None = None,
+    activations: list[str] | None = None,
 ) -> None:
     if s_values is None:
         s_values = [1, 2, 3, 4]
     if dtypes is None:
         dtypes = ["f32", "fp16", "bf16"]
+    activations = _parse_activations(" ".join(activations or ["none"]))
     SLICES_DIR.mkdir(exist_ok=True)
     config = BuildConfig(
         k_min=k_min,
@@ -509,21 +573,20 @@ def main(
         s_values=s_values,
         k_bucket_size=k_bucket_size,
     )
-    gen_config_header(config, dtypes)
-    global FAMILIES
-    FAMILIES = _filter_dtypes(FAMILIES, dtypes)
-    written = gen_slice_files(config)
+    gen_config_header(config, dtypes, activations=activations)
+    families = _activation_families(_filter_dtypes(FAMILIES, dtypes), activations)
+    written = gen_slice_files(config, families)
     # Split into f32/h2 headers (not one combined backward header): dispatch_back_f32 needs
     # the f32 _mt functions declared BEFORE it, and dispatch_back_h2_accum needs the h2 _mt
     # functions declared before IT, at two different points in dw_1d_back.cuh -- a single
     # combined include can only satisfy one of those two insertion points.
-    fwd = [f for f in FAMILIES if f.key in FWD_KEYS]
+    fwd = [f for f in families if f.key.startswith("fwd_")]
     back_f32 = [
-        f for f in FAMILIES if f.key.startswith("back_") and f.key.endswith("f32")
+        f for f in families if f.key.startswith("back_") and f.key.endswith("f32")
     ]
     back_h2 = [
         f
-        for f in FAMILIES
+        for f in families
         if f.key.startswith("back_")
         and (f.key.endswith("h2") or f.key.endswith("bf16"))
     ]
@@ -533,7 +596,7 @@ def main(
     print(
         f"generated dw_1d_config.gen.cuh + {len(written)} slice files + 3 router headers "
         f"(k_min={k_min}, k_max={k_max}, c_step={c_step}, c_max={c_max}, "
-        f"s_values={s_values}, k_bucket_size={k_bucket_size}, dtypes={dtypes})"
+        f"s_values={s_values}, k_bucket_size={k_bucket_size}, dtypes={dtypes}, activations={activations})"
     )
 
 
@@ -547,6 +610,9 @@ if __name__ == "__main__":
     s_values = args.s_values
     if s_values is None or not s_values:
         s_values = [int(s) for s in _os.environ.get("DW1D_S_VALUES", "1 2 3 4").split()]
+    activations = args.activations
+    if activations is None:
+        activations = _parse_activations(_os.environ.get("DW1D_ACTIVATIONS", "none"))
     main(
         k_min=args.k_min,
         k_max=args.k_max,
@@ -555,4 +621,5 @@ if __name__ == "__main__":
         s_values=s_values,
         k_bucket_size=args.k_bucket_size,
         dtypes=dtypes,
+        activations=activations,
     )
