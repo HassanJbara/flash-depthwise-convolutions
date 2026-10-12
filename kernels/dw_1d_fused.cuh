@@ -709,7 +709,8 @@ static void dispatch_fused_back_f32_cwalk(int c, int k, const float *x, const fl
         {
             // dw1d_fused_back_f32 tiles blockIdx.y over the D (ipos) space, not Dout -- size DBF
             // off e.dwork (was e.dout, which under stride inflated grid.y by ~S x).
-            const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
+            // A100 policy: cap DBF at 8 for K <= DW1D_BACK_DBF8_KMAX (dw1d_back_dbf_for).
+            const int dbf = dw1d_back_dbf_for(e.dwork, dw1d_rx_for_s(S), k);
             dispatch_fused_back_f32_c<C, Klo, Khi, S>(dbf, k, x, w, v, dW, dX, e, stream);
         }
         else
@@ -752,6 +753,9 @@ static inline void dw1d_fused_slab(int c, const int *spatial, int rank, int sw, 
 // Deployed f32 entry: drives the slab loop through the slice routers. `spatial`/`rank` carry the
 // real extents and s_w/s_h the per-axis stride, so this is now the same generality as the _ext
 // twin below -- that one just skips the slices (single-TU builds).
+// Guarded by DW1D_DTYPES_F32 (the DW1D_DTYPES build filter): the f32 slice routers it calls are
+// generated only in f32-including builds.
+#if DW1D_DTYPES_F32
 static inline void dispatch_fused_wh(int c, const int *spatial, int rank, int k, int sw, int sh,
                                      const float *x, const float *w_w, const float *w_h, float *out,
                                      int N, cudaStream_t stream = 0, int SBsel = 2)
@@ -765,6 +769,7 @@ static inline void dispatch_fused_wh(int c, const int *spatial, int rank, int k,
     else
         dw1d_fused_slab<2>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
 }
+#endif // DW1D_DTYPES_F32
 
 // ---- fused separable W->H BACKWARD, slab-blocked with L2-resident mid/dmid ---------------------
 // Backward of the forward above: given the upstream gradient dout = dL/dout, produce dx, dw_w, dw_h
@@ -788,6 +793,8 @@ static inline void dispatch_fused_wh(int c, const int *spatial, int rank, int k,
 
 // Deployed any-shape fused backward (slice-routed). Pass structure and extents per pass are
 // identical to dispatch_fused_wh_back_ext below; only the launcher differs.
+// Guarded by DW1D_DTYPES_F32 (the DW1D_DTYPES build filter), as dispatch_fused_wh above.
+#if DW1D_DTYPES_F32
 static inline void dispatch_fused_wh_back(int c, const int *spatial, int rank, int k, int sw, int sh,
                                           const float *x, const float *w_w, const float *w_h,
                                           const float *dout, float *dx, float *dw_w, float *dw_h,
@@ -814,6 +821,7 @@ static inline void dispatch_fused_wh_back(int c, const int *spatial, int rank, i
     cudaFreeAsync(mid, stream);
     cudaFreeAsync(dmid, stream);
 }
+#endif // DW1D_DTYPES_F32
 
 // Deployed any-shape h2 fused backward; dW accumulates in FP32 and is down-converted once.
 template <typename E>

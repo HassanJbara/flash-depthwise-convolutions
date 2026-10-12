@@ -256,6 +256,43 @@ def _bf16_twin(fam: Family) -> Family:
 
 FAMILIES += [_bf16_twin(f) for f in FAMILIES if f.key.endswith("h2")]
 
+
+def _filter_dtypes(families: list[Family], dtypes: list[str]) -> list[Family]:
+    """DW1D_DTYPES filter (env/CLI, default all): 'f32' keeps the *_f32 families,
+    'fp16' the *_h2 ones, 'bf16' the *_bf16 twins. Filtering fp16/bf16 shrinks the
+    slice set (and the wheel's op surface) accordingly; f32 exclusion also disables
+    the f32 ops in csrc/dw_1d_ext.cu via the same DW1D_DTYPES_* defines."""
+    keep_f32 = "f32" in dtypes
+    keep_h2 = "fp16" in dtypes or "bf16" in dtypes
+    keep_bf16 = "bf16" in dtypes
+    out = []
+    for f in families:
+        if f.key.endswith("_f32"):
+            if not keep_f32:
+                continue
+        elif f.key.endswith("h2"):  # fp16 half families (pre-twin keys)
+            if not keep_h2:
+                continue
+        elif f.key.endswith("bf16"):
+            if not keep_bf16:
+                continue
+        out.append(f)
+    return out
+
+
+_DTYPE_ALIASES = {"half": "fp16", "float32": "f32", "float": "f32"}
+
+
+def _parse_dtypes(raw: str) -> list[str]:
+    dtypes = []
+    for tok in raw.replace(",", " ").split():
+        t = _DTYPE_ALIASES.get(tok, tok)
+        if t not in ("f32", "fp16", "bf16"):
+            raise ValueError(f"DW1D_DTYPES: unknown dtype {tok!r} (want subset of f32 fp16 bf16)")
+        if t not in dtypes:
+            dtypes.append(t)
+    return dtypes
+
 FWD_KEYS = {
     "fwd_f32",
     "fwd_causal_f32",
@@ -288,7 +325,7 @@ def write_if_changed(path: pathlib.Path, content: str) -> None:
 
 
 def gen_config_header(
-    config: BuildConfig, out_name: str = "dw_1d_config.gen.cuh"
+    config: BuildConfig, dtypes: list[str], out_name: str = "dw_1d_config.gen.cuh"
 ) -> pathlib.Path:
     content = (
         BANNER
@@ -296,7 +333,12 @@ def gen_config_header(
         + f"#ifndef DW1D_K_MIN\n#define DW1D_K_MIN {config.k_min}\n#endif\n\n"
         + f"#ifndef DW1D_K_MAX\n#define DW1D_K_MAX {config.k_max}\n#endif\n\n"
         + f"#ifndef DW1D_C_STEP\n#define DW1D_C_STEP {config.c_step}\n#endif\n\n"
-        + f"#ifndef DW1D_C_MAX\n#define DW1D_C_MAX {config.c_max}\n#endif\n"
+        + f"#ifndef DW1D_C_MAX\n#define DW1D_C_MAX {config.c_max}\n#endif\n\n"
+        + "// dtype build filter (DW1D_DTYPES): gates op registration + dispatch in the\n"
+        + "// extension TU; slices are filtered at generation time instead.\n"
+        + f"#define DW1D_DTYPES_F32 {1 if 'f32' in dtypes else 0}\n"
+        + f"#define DW1D_DTYPES_FP16 {1 if 'fp16' in dtypes else 0}\n"
+        + f"#define DW1D_DTYPES_BF16 {1 if 'bf16' in dtypes else 0}\n"
     )
     path = KERNELS_DIR / out_name
     write_if_changed(path, content)
@@ -432,8 +474,15 @@ def parse_args() -> argparse.Namespace:
         dest="s_values",
         type=int,
         nargs="+",
-        default=[1, 2, 3, 4],
-        help="Stride values to support",
+        default=None,
+        help="Stride values to support (default DW1D_S_VALUES env or '1 2 3 4')",
+    )
+    parser.add_argument(
+        "--dtypes",
+        dest="dtypes",
+        nargs="+",
+        default=None,
+        help="Subset of: f32 fp16 bf16 (default all). Also via the DW1D_DTYPES env var.",
     )
     return parser.parse_args()
 
@@ -445,9 +494,12 @@ def main(
     c_max: int = 128,
     s_values: list[int] | None = None,
     k_bucket_size: int = 8,
+    dtypes: list[str] | None = None,
 ) -> None:
     if s_values is None:
         s_values = [1, 2, 3, 4]
+    if dtypes is None:
+        dtypes = ["f32", "fp16", "bf16"]
     SLICES_DIR.mkdir(exist_ok=True)
     config = BuildConfig(
         k_min=k_min,
@@ -457,7 +509,9 @@ def main(
         s_values=s_values,
         k_bucket_size=k_bucket_size,
     )
-    gen_config_header(config)
+    gen_config_header(config, dtypes)
+    global FAMILIES
+    FAMILIES = _filter_dtypes(FAMILIES, dtypes)
     written = gen_slice_files(config)
     # Split into f32/h2 headers (not one combined backward header): dispatch_back_f32 needs
     # the f32 _mt functions declared BEFORE it, and dispatch_back_h2_accum needs the h2 _mt
@@ -479,17 +533,26 @@ def main(
     print(
         f"generated dw_1d_config.gen.cuh + {len(written)} slice files + 3 router headers "
         f"(k_min={k_min}, k_max={k_max}, c_step={c_step}, c_max={c_max}, "
-        f"s_values={s_values}, k_bucket_size={k_bucket_size})"
+        f"s_values={s_values}, k_bucket_size={k_bucket_size}, dtypes={dtypes})"
     )
 
 
 if __name__ == "__main__":
+    import os as _os
+
     args = parse_args()
+    dtypes = args.dtypes
+    if dtypes is None:
+        dtypes = _parse_dtypes(_os.environ.get("DW1D_DTYPES", "f32 fp16 bf16")).copy()
+    s_values = args.s_values
+    if s_values is None or not s_values:
+        s_values = [int(s) for s in _os.environ.get("DW1D_S_VALUES", "1 2 3 4").split()]
     main(
         k_min=args.k_min,
         k_max=args.k_max,
         c_step=args.c_step,
         c_max=args.c_max,
-        s_values=args.s_values,
+        s_values=s_values,
         k_bucket_size=args.k_bucket_size,
+        dtypes=dtypes,
     )

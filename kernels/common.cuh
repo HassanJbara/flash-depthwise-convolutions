@@ -79,11 +79,21 @@ constexpr int dw1d_cbh(int C) { return ((C / 2) < CT) ? (C / 2) : CT; } // half2
 // working-axis tile count (blockDim.y). Clamped to >=1 so tiny D (D<RX) still launches one tile
 // (its DB=RX>D positions are covered by the in-kernel bounds guards + ceil-div grid.y). Caps at TX,
 // so DB=TX*RX is the per-block span for any D>=TX*RX and larger D is covered by extra grid.y tiles.
+// The exact-fit policy below was chosen on L40S/sm_89; -DDW1D_DBF_OVERRIDE=N pins DBF (capped at
+// TX) for tuning sweeps, so other SMs can re-derive the policy.
+#ifdef DW1D_DBF_OVERRIDE
+constexpr int dw1d_dbf(int D, int RX)
+{
+    const int t = DW1D_DBF_OVERRIDE < TX ? DW1D_DBF_OVERRIDE : TX;
+    return t < 1 ? 1 : t;
+}
+#else
 constexpr int dw1d_dbf(int D, int RX)
 {
     const int t = (D < (TX * RX)) ? (D / RX) : TX;
     return t < 1 ? 1 : t;
 }
+#endif
 
 // Selects which spatial axis a pass convolves. Only used to BUILD the extents (dw1d_extents
 // indexes spatial[] by it); the kernels themselves see just `bool TrivialT` (= T==1), since H
@@ -136,7 +146,28 @@ static inline Dw1dExtents dw1d_extents(const int *spatial, int rank, int axis, i
 // multiply the already-large C x DBF x K x Axis instantiation tree by another 4x on top of S's
 // 4x) -- S and RX together only cost ~4x total, not ~16x. Restricting supported strides to
 // {1,2,3,4} (see dispatch_smem_f32/_mt below) keeps this a small closed set.
+// -DDW1D_RX_OVERRIDE=N pins RX for tuning sweeps (bypasses the S bucket).
+#ifdef DW1D_RX_OVERRIDE
+constexpr int dw1d_rx_for_s(int S) { return DW1D_RX_OVERRIDE; }
+#else
 constexpr int dw1d_rx_for_s(int S) { return S <= 2 ? RXV : 4; }
+#endif
+
+// ---- backward-pass DBF policy (A100/sm_80 re-tune) -------------------------
+// The fused-back and dX-gather kernels' smem windows scale with the per-block span
+// DB = DBF*RX; capping DBF at 8 doubles the resident-block count and wins at small/mid K
+// (N64 256x256: fused +8..14% at K=9..47, dX +3..5%), ties around K=55, and LOSES at
+// large K (fused -13% @K=95, -29% @K=127; dX -11%/-17%) where the halo re-read and
+// per-block compute dominate. dW_r keeps the exact fit (measured best at every K).
+// -DDW1D_BACK_DBF8_KMAX=N moves the boundary for sweeps.
+#ifndef DW1D_BACK_DBF8_KMAX
+#define DW1D_BACK_DBF8_KMAX 55
+#endif
+constexpr int dw1d_back_dbf_for(int dwork, int rx, int k)
+{
+    const int exact = dw1d_dbf(dwork, rx);
+    return (k <= DW1D_BACK_DBF8_KMAX && exact > 8) ? 8 : exact;
+}
 
 // ---- parallel-build slice entry points -------------------------------------
 // The full C x D x K x S instantiation tree is large, and nvcc compiles a translation
@@ -146,11 +177,11 @@ constexpr int dw1d_rx_for_s(int S) { return S <= 2 ? RXV : 4; }
 #include "dw_1d_slices.gen.cuh"
 
 // Coarsening factor G for dw1d_fused_back_f32/h2: how many lines one block folds together (see
-// the kernel's header comment). Tuned empirically (dw_1d_back.md): G=4 wins at D<=32 (G=8/16
-// over-coarsen -- too few blocks left to fill the GPU, actually REGRESSING vs G=1 at small D);
-// D>32 shows no benefit from any G (blocks are already plentiful / per-block work already large
-// enough), so G=1 there is both safest and fastest -- identical to the original single-line
-// kernel behavior.
+// the kernel's header comment). Re-measured on A100/sm_80 (N256 16x16/32x32 + N64 32x32):
+// D<=16 wants G=4 for both dtypes and every K (unchanged). At D=32 the winner is K- and
+// dtype-dependent (f32: G=1 at K=9..31; bf16: G=4 at K<=9 but G=1 at K=31), so the sm_89-era
+// "d<=32 -> G=4" bucket is kept as-is: it is never far off and a K/dtype split would regress
+// the common small-K bf16 cells (K=3/5 D=32: G=1 measured 24% SLOWER than G=4).
 // -DDW1D_BACK_G_OVERRIDE=N pins G to a fixed value for tuning sweeps (bypasses the D buckets).
 #ifdef DW1D_BACK_G_OVERRIDE
 constexpr int dw1d_back_g_for(int d)
@@ -175,19 +206,26 @@ constexpr int dw1d_back_g_for(int d)
 // below (needed by dispatch_back_f32 right below), all in one generated header.
 #include "dw_1d_back_slices_f32.gen.cuh"
 
-// ---- combined backward: pick the envelope winner by K (see dw_1d_back.md) ----------
-// Analysis envelope: the FUSED path (dX + dW in one pass, v loaded once, ~3x traffic) wins
-// K<=35; the SEPARATE path (dedicated dX gather kernel + register-tiled split-K dW, ~4x
-// traffic) wins K>=39. Crossover ~37. dX no longer needs a reversed-weight preprocessing
-// pass -- it gathers directly from v and w (see dw1d_dX_f32).
+// ---- combined backward: pick the envelope winner by K ----------
+// sm_89/L40S: fused (dX + dW in one pass, v loaded once, ~3x traffic) won only for
+// K<=37 -- past that its [K][CB] smem partial (~69KB at K=95) plus the double halo
+// window forced 1 block/SM on the ~100KB/SM parts, and the separate path (dedicated
+// dX gather + register-tiled split-K dW, ~4x traffic) finished sooner (dw_1d_back.md).
+// Re-measured on A100/sm_80 (164KB smem/SM): the fused kernel keeps 2 blocks/SM at
+// every K, and fused beats separate at ALL K (N64 256x256 axis W: 1.27x faster at K=3
+// rising to 1.7x at K=31..39, settling ~1.34x at K=127; H axis agrees), so the whole
+// range routes to the fused kernel. KHI=128 covers every supported K.
 #ifndef DW1D_BACK_FUSED_KHI
-#define DW1D_BACK_FUSED_KHI 37 // fused for K<=37, separate above (dw_1d_back.md envelope: fused<=35, sep>=39)
+#define DW1D_BACK_FUSED_KHI 128 // fused everywhere on sm_80 (see dw_1d_back.md for the sm_89 history)
 #endif
 
 // ---- combined h2 backward: envelope by K, fp32-scratch dW then down-convert -------
+// Re-measured on A100/sm_80: like the f32 side (see DW1D_BACK_FUSED_KHI above), the fused
+// dX+dW kernel wins at EVERY K -- 1.02x @K3 rising to 1.65x @K47 and still 1.48x @K127
+// (N64 256x256 axis W) -- because the 164KB smem/SM keeps it at 2 blocks/SM where the
+// L40S's ~100KB pushed it to 1 past the old crossover. KHI=128 covers every supported K.
 #ifndef DW1D_BACK_H2_FUSED_KHI
-#define DW1D_BACK_H2_FUSED_KHI 31 // fused for K<=31, separate above (profiled on L4: crossover at K~33,
-                                  // where the register-tiled dW + separate dX starts to win over fused)
+#define DW1D_BACK_H2_FUSED_KHI 128
 #endif
 
 // gen_slices.py generates one slice_*.cu per (K-bucket, stride) combination for each of the

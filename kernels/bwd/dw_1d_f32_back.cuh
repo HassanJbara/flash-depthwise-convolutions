@@ -2,6 +2,19 @@
 
 #include "../common.cuh"
 
+// Adaptive KC rule for dw1d_dW_f32_r, re-measured on A100/sm_80 (the sm_89-era rule was
+// "KC16, dropping to KC8 only past K=121", driven by a ~100KB/SM smem cliff). On sm_80
+// the x-window staging cost scales with the per-block span DB = DBF*RX: at DBF>=16
+// (Dout >= 128 @ RX=8) the smaller KC=8 chunk wins at EVERY K (N64 256x256: +8..17% vs
+// KC16 across K=31..127); small DBF (Dout < 128) keeps KC16 (deep-batch N256 64x64:
+// KC16 ties/beats KC8 up to K=127). Keyed off DBF, which is a template param here.
+#ifndef DW1D_DW_F32_KC_BIGDBF
+#define DW1D_DW_F32_KC_BIGDBF 8
+#endif
+#ifndef DW1D_DW_F32_KC_SMALLDBF
+#define DW1D_DW_F32_KC_SMALLDBF 16
+#endif
+
 // ---- A) fused dX + dW -------------------------------------------------------
 // Every (opos,kx) pair maps to exactly ONE ipos=opos*S+kx-r, so this kernel tiles by ipos
 // (D-space, like dX) and stages only a v WINDOW (no x-halo at all: x is read once per owned
@@ -13,6 +26,10 @@
 //
 
 // `spatial` is the x/dX extents in memory order; v lives in the Dout-space of `axis`.
+// Guarded by DW1D_DTYPES_F32 (the DW1D_DTYPES build filter): the f32 slice routers this
+// entry calls are generated only in f32-including builds; the extension TU registers the
+// f32 ops under the same guard.
+#if DW1D_DTYPES_F32
 static inline void dispatch_back_f32(int c, const int *spatial, int rank, int k, const float *x,
                                      const float *w, float *dX, float *dW, const float *v, int N,
                                      cudaStream_t stream = 0, Dw1dAxis axis = Dw1dAxis::W,
@@ -31,6 +48,7 @@ static inline void dispatch_back_f32(int c, const int *spatial, int rank, int k,
         dispatch_dW_f32_r_mt(c, spatial, rank, k, x, v, dW, N, stream, axis, s);
     }
 }
+#endif // DW1D_DTYPES_F32
 
 // ---- B3) register-tiled dW: the L1/smem pipe (not occupancy) caps (B). ncu @K=95: 248M
 // shared LOADS dominate 45M shared ATOMICS -> the x-window re-reads (K*RX per thread) are the wall.
@@ -129,8 +147,11 @@ static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW, 
             constexpr int CBF = dw1d_cbf(C);
             constexpr int DB = DBF * RX;
             constexpr int SW = (DB - 1) * S + K;
-            constexpr int KCcap = (KC < K ? KC : K);                // never exceed K or the requested cap
-            constexpr int KCc = (K > 121 && KCcap > 8) ? 8 : KCcap; // large K: KC=8 keeps 2 blocks/SM
+            constexpr int KCcap = (KC < K ? KC : K); // never exceed K or the requested cap
+            constexpr int KCbig = (DW1D_DW_F32_KC_BIGDBF < KCcap ? DW1D_DW_F32_KC_BIGDBF : KCcap);
+            constexpr int KCc = (DBF >= 16) ? KCbig : (DW1D_DW_F32_KC_SMALLDBF < KCcap
+                                                            ? DW1D_DW_F32_KC_SMALLDBF
+                                                            : KCcap); // see the rule above the fused section
             const int D = e.dwork, Dout = e.dout;
             dim3 b(CBF, DBF);
             // blockIdx.y indexes Dout-space here (unlike the dX/fused kernels, whose base is an
@@ -348,7 +369,8 @@ static void dispatch_dX_f32_cwalk(int c, int k, const float *w, const float *v, 
         {
             // dw1d_dX_f32 tiles blockIdx.y over the D (ipos) space, not Dout -- size DBF off
             // e.dwork so DB isn't ~S x too small under stride (was e.dout, inflating grid.y).
-            const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
+            // A100 policy: cap DBF at 8 for K <= DW1D_BACK_DBF8_KMAX (dw1d_back_dbf_for).
+            const int dbf = dw1d_back_dbf_for(e.dwork, dw1d_rx_for_s(S), k);
             dispatch_dX_f32_c<C, Klo, Khi, S, 1, TX, Causal>(dbf, k, w, v, dX, e, stream);
         }
         else
