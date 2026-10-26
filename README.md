@@ -4,6 +4,8 @@
 
 These are kernels for applying a 1D depthwise (causal) convolution on *any-D* tensor. In the 2D case it is equivalent to PyTorch's:
 ```py
+from flash_depthwise.modules import DepthwiseConv1d
+
 channels = 32
 kernel = 3
 stride = 1
@@ -21,7 +23,7 @@ out_mod_torch = dw_torch(x)
 print("Difference:", (out_mod2 - out_mod_torch).abs().max())
 ```
 
-In the causal case this is equivalent to [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d) but with support for larger kernels.
+In the causal case this is equivalent to [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d) but with support for larger kernels. The standalone operations are available under `flash_depthwise.ops`: `dw_1d`, `dw_1d_causal`, `dw_1d_transposed` and others.
 
 ## Features
 
