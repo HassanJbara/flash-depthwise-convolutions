@@ -26,6 +26,7 @@ class DepthwiseConv1d(torch.nn.Module):
         stride: int = 1,
         antialias: int | bool = False,
         activation: Literal["relu", "silu"] | None = None,
+        bias: bool = True,
     ):
         super().__init__()
         if kernel_size < 2:
@@ -38,6 +39,10 @@ class DepthwiseConv1d(torch.nn.Module):
         _activation_code(activation)
         self.activation: Literal["relu", "silu"] | None = activation
         self.weight = torch.nn.Parameter(torch.empty(channels, 1, kernel_size))
+        if bias:
+            self.bias = torch.nn.Parameter(torch.empty(channels))
+        else:
+            self.register_parameter("bias", None)
         self._antialias_matrix: torch.Tensor | None
         if self.antialias:
             self.register_buffer(
@@ -68,6 +73,9 @@ class DepthwiseConv1d(torch.nn.Module):
 
     def reset_parameters(self):
         torch.nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+        if self.bias is not None:
+            bound = 1 / math.sqrt(self.kernel_size)
+            torch.nn.init.uniform_(self.bias, -bound, bound)
 
     def _as_conv1d_weight(self, w):
         if w.dim() == 3:
@@ -97,7 +105,8 @@ class DepthwiseConv1d(torch.nn.Module):
         "x: NHWC (2D) or NDHWC (3D)"
         x = _autocast_input(x)
         return dw_1d(
-            x, self.taps(x.dtype), self.axis, x.dim() == 5, self.stride, self.activation
+            x, self.taps(x.dtype), self.axis, x.dim() == 5, self.stride, self.activation,
+            bias=self.bias.to(x.dtype) if self.bias is not None else None,
         )
 
 
@@ -118,6 +127,7 @@ class SeparableDepthwiseConv(torch.nn.Module):
         checkpoint: bool = False,
         activation: Literal["relu", "silu"] | None = None,
         spatial_dims: Literal[2, 3] = 3,
+        bias: bool = True,
     ):
         super().__init__()
         if spatial_dims not in (2, 3):
@@ -126,7 +136,7 @@ class SeparableDepthwiseConv(torch.nn.Module):
         self.fused = fused
         self.checkpoint = checkpoint
         self.activation: Literal["relu", "silu"] | None = activation
-        self.conv_w = DepthwiseConv1d(channels, kernel_size, 0, stride, antialias)
+        self.conv_w = DepthwiseConv1d(channels, kernel_size, 0, stride, antialias, bias=bias)
         self.conv_h = DepthwiseConv1d(
             channels,
             kernel_size,
@@ -134,10 +144,11 @@ class SeparableDepthwiseConv(torch.nn.Module):
             stride,
             antialias,
             activation=activation if spatial_dims == 2 else None,
+            bias=bias,
         )
         self.conv_d = (
             DepthwiseConv1d(
-                channels, kernel_size, 2, stride, antialias, activation=activation
+                channels, kernel_size, 2, stride, antialias, activation=activation, bias=bias
             )
             if spatial_dims == 3
             else None
@@ -160,6 +171,8 @@ class SeparableDepthwiseConv(torch.nn.Module):
                 self.conv_w.stride,
                 self.conv_h.stride,
                 self.activation if self.spatial_dims == 2 else None,
+                bias_w=self.conv_w.bias.to(x.dtype) if self.conv_w.bias is not None else None,
+                bias_h=self.conv_h.bias.to(x.dtype) if self.conv_h.bias is not None else None,
             )
         else:
             fn_hw = lambda x: self.conv_h(self.conv_w(x))

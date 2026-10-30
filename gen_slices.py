@@ -39,6 +39,7 @@ class BuildConfig:
     s_values: list[int] = field(default_factory=lambda: [1, 2, 3, 4])
     k_buckets: list[tuple[int, int, int]] = field(default_factory=list)
     k_bucket_size: int = 8
+    c_min: int = 32
 
     def __post_init__(self):
         if self.k_min < 2 or self.k_max < self.k_min:
@@ -47,6 +48,14 @@ class BuildConfig:
             )
         if self.k_bucket_size < 1:
             raise ValueError("k_bucket_size must be positive")
+        if self.c_min < 32 or self.c_min % 32:
+            raise ValueError(
+                "c_min must be a positive multiple of 32; C=3 is always included separately"
+            )
+        if self.c_step < 32 or self.c_step % 32:
+            raise ValueError("c_step must be a positive multiple of 32")
+        if self.c_max != 3 and self.c_max < self.c_min:
+            raise ValueError("c_max must be greater than or equal to c_min")
         if not self.k_buckets:
             self.generate_k_buckets()
 
@@ -97,7 +106,7 @@ FAMILIES = [
         func_prefix="dw1d_causal_f32_slice",
         header="../kernels/fwd/dw_1d_f32.cuh",
         cwalk="dispatch_smem_f32_cwalk",
-        cwalk_extra=["DW1D_C_STEP", "DW1D_C_MAX", "true"],
+        cwalk_extra=["DW1D_C_MIN", "DW1D_C_MAX", "true"],
         params=[("const float *", "x"), ("const float *", "w"), ("float *", "o")],
         mt_name="dispatch_smem_f32_causal_mt",
         s_values=(1,),
@@ -118,7 +127,7 @@ FAMILIES = [
         func_prefix="dw1d_causal_h2_slice",
         header="../kernels/fwd/dw_1d_half.cuh",
         cwalk="dispatch_smem_pipe_h2_cwalk",
-        cwalk_extra=["GVAL", "DW1D_C_STEP", "DW1D_C_MAX", "true"],
+        cwalk_extra=["GVAL", "DW1D_C_MIN", "DW1D_C_MAX", "true"],
         params=[("const half *", "x"), ("const half *", "w"), ("half *", "o")],
         mt_name="dispatch_smem_pipe_h2_causal_mt",
         s_values=(1,),
@@ -165,7 +174,7 @@ FAMILIES = [
         func_prefix="dw1d_dX_causal_f32_slice",
         header="../kernels/bwd/dw_1d_f32_back.cuh",
         cwalk="dispatch_dX_f32_cwalk",
-        cwalk_extra=["DW1D_C_STEP", "DW1D_C_MAX", "true"],
+        cwalk_extra=["DW1D_C_MIN", "DW1D_C_MAX", "true"],
         params=[("const float *", "w"), ("const float *", "v"), ("float *", "dX")],
         mt_name="dispatch_dX_f32_causal_mt",
         s_values=(1,),
@@ -176,7 +185,7 @@ FAMILIES = [
         func_prefix="dw1d_dW_causal_f32_slice",
         header="../kernels/bwd/dw_1d_f32_back.cuh",
         cwalk="dispatch_dW_f32_r_cwalk",
-        cwalk_extra=["16", "DW1D_C_STEP", "DW1D_C_MAX", "true"],
+        cwalk_extra=["16", "DW1D_C_MIN", "DW1D_C_MAX", "true"],
         params=[("const float *", "x"), ("const float *", "v"), ("float *", "dW")],
         mt_name="dispatch_dW_f32_r_causal_mt",
         s_values=(1,),
@@ -223,7 +232,7 @@ FAMILIES = [
         func_prefix="dw1d_dX_causal_h2_slice",
         header="../kernels/bwd/dw_1d_half_back.cuh",
         cwalk="dispatch_dX_h2_cwalk",
-        cwalk_extra=["DW1D_C_STEP", "DW1D_C_MAX", "true"],
+        cwalk_extra=["DW1D_C_MIN", "DW1D_C_MAX", "true"],
         params=[("const half *", "w"), ("const half *", "v"), ("half *", "dX")],
         mt_name="dispatch_dX_h2_causal_mt",
         s_values=(1,),
@@ -234,7 +243,7 @@ FAMILIES = [
         func_prefix="dw1d_dW_causal_h2_slice",
         header="../kernels/bwd/dw_1d_half_back.cuh",
         cwalk="dispatch_dW_h2_r_cwalk",
-        cwalk_extra=["16", "DW1D_C_STEP", "DW1D_C_MAX", "true"],
+        cwalk_extra=["16", "DW1D_C_MIN", "DW1D_C_MAX", "true"],
         params=[("const half *", "x"), ("const half *", "v"), ("float *", "dW")],
         mt_name="dispatch_dW_h2_r_causal_mt",
         s_values=(1,),
@@ -327,8 +336,8 @@ def _activation_families(
         for fam in families:
             prefix, dtype = fam.key.rsplit("_", 1)
             extra = list(fam.cwalk_extra)
-            if "DW1D_C_STEP" not in extra:
-                extra.extend(["DW1D_C_STEP", "DW1D_C_MAX"])
+            if "DW1D_C_MIN" not in extra:
+                extra.extend(["DW1D_C_MIN", "DW1D_C_MAX"])
                 if not fam.key.startswith("back_fused_"):
                     extra.append("false")
             if dtype in ("h2", "bf16"):
@@ -349,15 +358,34 @@ def _activation_families(
 
 
 def state_decl(fam: Family, default: bool = False, runtime: bool = False) -> str:
-    if fam.activation == "none" and not runtime:
-        return ""
     element = fam.params[0][0].removeprefix("const ").strip().removesuffix("*").strip()
     qualifier = "const " if fam.key.startswith("back_") else ""
     return f", {qualifier}{element} *preactivation" + (" = nullptr" if default else "")
 
 
 def state_arg(fam: Family) -> str:
-    return ", preactivation" if fam.activation != "none" else ""
+    return ", preactivation"
+
+
+def bias_decl(fam: Family, default: bool = False) -> str:
+    if fam.key.startswith("fwd_"):
+        element = (
+            fam.params[0][0].removeprefix("const ").strip().removesuffix("*").strip()
+        )
+        declaration = f", const {element} *bias"
+    elif fam.key.startswith(("back_fused_", "back_dW_")):
+        declaration = ", float *dbias"
+    else:
+        return ""
+    return declaration + (" = nullptr" if default else "")
+
+
+def bias_arg(fam: Family) -> str:
+    if fam.key.startswith("fwd_"):
+        return ", bias"
+    if fam.key.startswith(("back_fused_", "back_dW_")):
+        return ", dbias"
+    return ""
 
 
 FWD_KEYS = {
@@ -403,6 +431,7 @@ def gen_config_header(
         + "#pragma once\n\n"
         + f"#ifndef DW1D_K_MIN\n#define DW1D_K_MIN {config.k_min}\n#endif\n\n"
         + f"#ifndef DW1D_K_MAX\n#define DW1D_K_MAX {config.k_max}\n#endif\n\n"
+        + f"#ifndef DW1D_C_MIN\n#define DW1D_C_MIN {config.c_min}\n#endif\n\n"
         + f"#ifndef DW1D_C_STEP\n#define DW1D_C_STEP {config.c_step}\n#endif\n\n"
         + f"#ifndef DW1D_C_MAX\n#define DW1D_C_MAX {config.c_max}\n#endif\n\n"
         + "// dtype build filter (DW1D_DTYPES): gates op registration + dispatch in the\n"
@@ -435,9 +464,9 @@ def gen_slice_files(
                     + f"// {fam.key}: K in [{klo}, {khi}], stride S={s}.\n"
                     + f'#include "{fam.header}"\n\n'
                     + f"void {fn}(int c, Dw1dExtents e, int k, {param_decl_list(fam)}, "
-                    + f"cudaStream_t stream{state_decl(fam)})\n"
+                    + f"cudaStream_t stream{state_decl(fam)}{bias_decl(fam)})\n"
                     + "{\n"
-                    + f"    {fam.cwalk}<{targs}>(c, k, {param_name_list(fam)}, e, stream{state_arg(fam)});\n"
+                    + f"    {fam.cwalk}<{targs}>(c, k, {param_name_list(fam)}, e, stream{state_arg(fam)}{bias_arg(fam)});\n"
                     + "}\n"
                 )
                 path = SLICES_DIR / slice_file_name(fam, s, bucket)
@@ -467,7 +496,7 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
                 fn = slice_fn_name(fam, s, bucket)
                 lines.append(
                     f"void {fn}(int c, Dw1dExtents e, int k, {param_decl_list(fam)}, "
-                    f"cudaStream_t stream{state_decl(fam)});\n"
+                    f"cudaStream_t stream{state_decl(fam)}{bias_decl(fam)});\n"
                 )
         lines.append("\n")
 
@@ -475,7 +504,7 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
         if fam.activation != "none":
             lines.append(
                 f"static inline void {fam.mt_name}(int c, const int *spatial, int rank, int k, "
-                f"{param_decl_list(fam)}, int N, cudaStream_t stream, Dw1dAxis axis, int s{state_decl(fam)});\n"
+                f"{param_decl_list(fam)}, int N, cudaStream_t stream, Dw1dAxis axis, int s{state_decl(fam)}{bias_decl(fam)});\n"
             )
     lines.append("\n")
 
@@ -489,10 +518,15 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
             if fam.activation == "none"
             else state_decl(fam, default=True)
         )
+        runtime_args += bias_decl(fam, default=True)
         lines.append(
             f"static inline void {fam.mt_name}({arg_decls}, cudaStream_t stream = 0,\n"
             f"                                {' ' * (len(fam.mt_name) - 8)}Dw1dAxis axis = Dw1dAxis::W, int s = 1{runtime_args})\n"
             "{\n"
+        )
+        lines.append(
+            "    if (!dw1d_channels_supported(c))\n"
+            '        throw std::invalid_argument("channel count not included in this build");\n'
         )
         if fam.activation == "none":
             lines.append("    switch (activation)\n    {\n")
@@ -509,7 +543,7 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
                 ):
                     lines.append(
                         f"    case Dw1dActivation::{selected.activation.capitalize()}:\n"
-                        f"        return {selected.mt_name}(c, spatial, rank, k, {param_name_list(fam)}, N, stream, axis, s, preactivation);\n"
+                        f"        return {selected.mt_name}(c, spatial, rank, k, {param_name_list(fam)}, N, stream, axis, s, preactivation{bias_arg(fam)});\n"
                     )
             lines.append(
                 '    default: throw std::invalid_argument("activation not included in this build");\n'
@@ -534,7 +568,7 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
                 kbranch = "if" if j == 0 else "else if"
                 fn = slice_fn_name(fam, s, bucket)
                 lines.append(
-                    f"        {kbranch} (k <= {khi})\n            {fn}(c, e, k, {param_name_list(fam)}, stream{state_arg(fam)});\n"
+                    f"        {kbranch} (k <= {khi})\n            {fn}(c, e, k, {param_name_list(fam)}, stream{state_arg(fam)}{bias_arg(fam)});\n"
                 )
             lines.append("    }\n")
         lines.append(
@@ -570,6 +604,14 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=8,
         help="Maximum number of K values per translation unit",
+    )
+    parser.add_argument(
+        "--c-min",
+        "--c_min",
+        dest="c_min",
+        type=int,
+        default=None,
+        help="Minimum regular channels, a multiple of 32; C=3 is always included (default DW1D_C_MIN env or 32)",
     )
     parser.add_argument(
         "--c-step",
@@ -628,6 +670,7 @@ def main(
     dtypes: list[str] | None = None,
     activations: list[str] | None = None,
     causal: bool = True,
+    c_min: int = 32,
 ) -> None:
     if s_values is None:
         s_values = [1, 2, 3, 4]
@@ -640,6 +683,7 @@ def main(
         k_max=k_max,
         c_step=c_step,
         c_max=c_max,
+        c_min=c_min,
         s_values=s_values,
         k_bucket_size=k_bucket_size,
     )
@@ -668,7 +712,7 @@ def main(
     gen_router_header(back_h2, "dw_1d_back_slices_h2.gen.cuh", config)
     print(
         f"generated dw_1d_config.gen.cuh + {len(written)} slice files + 3 router headers "
-        f"(k_min={k_min}, k_max={k_max}, c_step={c_step}, c_max={c_max}, "
+        f"(k_min={k_min}, k_max={k_max}, c_min={c_min}, c_step={c_step}, c_max={c_max}, "
         f"s_values={s_values}, k_bucket_size={k_bucket_size}, dtypes={dtypes}, activations={activations}, causal={causal})"
     )
 
@@ -677,6 +721,9 @@ if __name__ == "__main__":
     import os as _os
 
     args = parse_args()
+    c_min = args.c_min
+    if c_min is None:
+        c_min = int(_os.environ.get("DW1D_C_MIN", "32"))
     dtypes = args.dtypes
     if dtypes is None:
         dtypes = _parse_dtypes(_os.environ.get("DW1D_DTYPES", "f32 fp16 bf16")).copy()
@@ -694,6 +741,7 @@ if __name__ == "__main__":
         k_max=args.k_max,
         c_step=args.c_step,
         c_max=args.c_max,
+        c_min=c_min,
         s_values=s_values,
         k_bucket_size=args.k_bucket_size,
         dtypes=dtypes,

@@ -9,6 +9,26 @@ same K. Each pass uses left padding `(K-1)//2` and right padding `K-1-left`, so 
 K preserves the same output extents as odd K. The slab strategy, intermediate sizes,
 dtype precision, and backward crossover thresholds are unchanged.
 
+## Independent per-axis bias
+
+`dw_1d_fused(..., bias_w=None, bias_h=None)` computes
+`conv_H(conv_W(x, w_w) + bias_w, w_h) + bias_h`, with either bias optional and
+final-only activation. Each bias is `[C]`, matches input dtype/device, and is
+forwarded to the same runtime single-axis epilogue. Bias vectors do not receive
+spatial or slab offsets.
+
+Backward recomputes W's intermediate with `bias_w`, even when that bias is frozen.
+Otherwise H's weight gradient would be incorrect. H's bias gradient reduces its
+activation-corrected incoming gradient; W's reduces dmid. Both accumulate across
+all slabs, are zeroed once per operation, and use FP32 until the final low-precision
+cast. A missing/unrequested bias gradient adds no accumulator or cast.
+
+Raw fused backward returns `(dX, dW_w, dW_h, dbias_w, dbias_h)`, with optional
+last entries. The W bias is also passed for recomputation, independently of whether
+its gradient is requested. Module W/H/Z biases and state dictionaries agree between
+fused, unfused, and checkpointed execution; activation remains final-axis only.
+Use the `PROBE_SLAB` mode in `tests/bias_probe.cu` for current native checks.
+
 ## Optional final activation
 
 Kernel-level `dw1d_fused_slab_activated<SB, Activation>` and

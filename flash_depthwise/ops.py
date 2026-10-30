@@ -32,9 +32,11 @@ def _dtype_op(x, names):
     return getattr(torch.ops.flash_depthwise, name)
 
 
-def _convolve(op, tensors, args, activation):
-    save = torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors)
-    output, _ = op(*tensors, *args, activation, save)
+def _convolve(op, tensors, args, activation, biases=()):
+    save = torch.is_grad_enabled() and any(
+        tensor is not None and tensor.requires_grad for tensor in (*tensors, *biases)
+    )
+    output, _ = op(*tensors, *args, activation, save, *biases)
     return output
 
 
@@ -45,6 +47,8 @@ def dw_1d(
     use_3d: bool = False,
     stride: int = 1,
     activation: Literal["relu", "silu"] | None = None,
+    *,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     mode = _activation_code(activation)
     return _convolve(
@@ -52,6 +56,7 @@ def dw_1d(
         (x, w),
         (axis, use_3d, stride),
         mode,
+        (bias,),
     )
 
 
@@ -59,13 +64,15 @@ def dw_1d_causal(
     x: torch.Tensor,
     w: torch.Tensor,
     activation: Literal["relu", "silu"] | None = None,
+    *,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Causal depthwise convolution on contiguous (N, L, C) input."""
     if x.ndim != 3:
         raise ValueError("Expected x to have shape (N, L, C)")
     mode = _activation_code(activation)
     op = _dtype_op(x, ("dw_1d_causal", "dw_1d_causal_half", "dw_1d_causal_bf16"))
-    return _convolve(op, (x.unsqueeze(1), w), (), mode).squeeze(1)
+    return _convolve(op, (x.unsqueeze(1), w), (), mode, (bias,)).squeeze(1)
 
 
 def dw_1d_fused(
@@ -76,6 +83,9 @@ def dw_1d_fused(
     stride_w: int = 1,
     stride_h: int = 1,
     activation: Literal["relu", "silu"] | None = None,
+    *,
+    bias_w: torch.Tensor | None = None,
+    bias_h: torch.Tensor | None = None,
 ) -> torch.Tensor:
     mode = _activation_code(activation)
     return _convolve(
@@ -83,6 +93,7 @@ def dw_1d_fused(
         (x, w_w, w_h),
         (use_3d, stride_w, stride_h),
         mode,
+        (bias_w, bias_h),
     )
 
 
@@ -93,8 +104,10 @@ def dw_1d_half_pipe(
     use_3d: bool = False,
     stride: int = 1,
     activation: Literal["relu", "silu"] | None = None,
+    *,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return dw_1d(x, w, axis, use_3d, stride, activation)
+    return dw_1d(x, w, axis, use_3d, stride, activation, bias=bias)
 
 
 def dw_1d_fused_half(
@@ -105,8 +118,13 @@ def dw_1d_fused_half(
     stride_w: int = 1,
     stride_h: int = 1,
     activation: Literal["relu", "silu"] | None = None,
+    *,
+    bias_w: torch.Tensor | None = None,
+    bias_h: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return dw_1d_fused(x, w_w, w_h, use_3d, stride_w, stride_h, activation)
+    return dw_1d_fused(
+        x, w_w, w_h, use_3d, stride_w, stride_h, activation, bias_w=bias_w, bias_h=bias_h
+    )
 
 
 def dw_1d_transposed(
@@ -150,8 +168,10 @@ def dw_1d_bf16(
     use_3d: bool = False,
     stride: int = 1,
     activation: Literal["relu", "silu"] | None = None,
+    *,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return dw_1d(x, w, axis, use_3d, stride, activation)
+    return dw_1d(x, w, axis, use_3d, stride, activation, bias=bias)
 
 
 def dw_1d_fused_bf16(
@@ -162,8 +182,13 @@ def dw_1d_fused_bf16(
     stride_w: int = 1,
     stride_h: int = 1,
     activation: Literal["relu", "silu"] | None = None,
+    *,
+    bias_w: torch.Tensor | None = None,
+    bias_h: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return dw_1d_fused(x, w_w, w_h, use_3d, stride_w, stride_h, activation)
+    return dw_1d_fused(
+        x, w_w, w_h, use_3d, stride_w, stride_h, activation, bias_w=bias_w, bias_h=bias_h
+    )
 
 
 def dw_1d_transposed_bf16(

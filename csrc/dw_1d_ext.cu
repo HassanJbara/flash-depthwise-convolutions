@@ -48,6 +48,35 @@ static inline E *dw1d_mptr(torch::stable::Tensor &t)
 }
 
 using Dw1dForwardResult = std::tuple<torch::stable::Tensor, std::optional<torch::stable::Tensor>>;
+static void dw1d_check_channels(int channels)
+{
+    STD_TORCH_CHECK(dw1d_channels_supported(channels), "C must be 3 or follow the compiled channel range: ",
+                    DW1D_C_MIN, " + n * ", DW1D_C_STEP, " up to ", DW1D_C_MAX);
+}
+
+using Dw1dBackwardResult = std::tuple<torch::stable::Tensor, torch::stable::Tensor,
+                                    std::optional<torch::stable::Tensor>>;
+using Dw1dFusedBackwardResult = std::tuple<torch::stable::Tensor, torch::stable::Tensor,
+                                         torch::stable::Tensor, std::optional<torch::stable::Tensor>,
+                                         std::optional<torch::stable::Tensor>>;
+
+static std::optional<torch::stable::Tensor> dw1d_bias(
+    const torch::stable::Tensor &x, const std::optional<torch::stable::Tensor> &bias)
+{
+    if (!bias)
+        return std::nullopt;
+    STD_TORCH_CHECK(bias->dim() == 1 && bias->size(0) == x.size(x.dim() - 1), "bias must have shape (C,)");
+    STD_TORCH_CHECK(bias->device() == x.device() && bias->scalar_type() == x.scalar_type(),
+                    "bias must match the input device and dtype");
+    return torch::stable::contiguous(*bias);
+}
+
+static std::optional<torch::stable::Tensor> dw1d_bias_gradient(const torch::stable::Tensor &x, bool requested)
+{
+    if (!requested)
+        return std::nullopt;
+    return torch::stable::empty(std::vector<int64_t>{x.size(x.dim() - 1)}, x.scalar_type(), std::nullopt, x.device());
+}
 
 static std::optional<torch::stable::Tensor> dw1d_save(const torch::stable::Tensor &out, int64_t activation, bool save)
 {
@@ -87,7 +116,8 @@ Dw1dForwardResult dw_1d_cuda(
     const int axis = 0,
     const bool use_3d = false,
     const int64_t stride = 1,
-    const int64_t activation = 0, const bool save = false)
+    const int64_t activation = 0, const bool save = false,
+    const std::optional<torch::stable::Tensor> &bias = std::nullopt)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -119,7 +149,7 @@ Dw1dForwardResult dw_1d_cuda(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(D > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -139,15 +169,18 @@ Dw1dForwardResult dw_1d_cuda(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     auto state = dw1d_save(out, activation, save);
+    auto bias_contig = dw1d_bias(x, bias);
     dispatch_smem_f32_mt(C, sp, rank, K, x_ptr, w_ptr, out_ptr, N, stream, dw_axis, (int)stride,
-                         static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<float>(*state) : nullptr);
+                         static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<float>(*state) : nullptr,
+                         bias_contig ? dw1d_cptr<float>(*bias_contig) : nullptr);
     return {out, state};
 }
 
 #if DW1D_CAUSAL
 Dw1dForwardResult dw_1d_causal_cuda(
     const torch::stable::Tensor &x,
-    const torch::stable::Tensor &w, const int64_t activation = 0, const bool save = false)
+    const torch::stable::Tensor &w, const int64_t activation = 0, const bool save = false,
+    const std::optional<torch::stable::Tensor> &bias = std::nullopt)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -163,8 +196,7 @@ Dw1dForwardResult dw_1d_causal_cuda(
     const int C = x_contig.size(3);
     const int K = w_contig.size(0);
     STD_TORCH_CHECK(N > 0 && L > 0, "N and L must be positive");
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0),
-                    "C must be 3 or a positive multiple of ", DW1D_C_STEP, " <= ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX,
                     "K must be in [", DW1D_K_MIN, ", ", DW1D_K_MAX, "]");
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C)");
@@ -174,17 +206,19 @@ Dw1dForwardResult dw_1d_causal_cuda(
         x_contig.sizes(), x_contig.scalar_type(), std::nullopt, x_contig.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
     auto state = dw1d_save(out, activation, save);
+    auto bias_contig = dw1d_bias(x, bias);
     dispatch_smem_f32_causal_mt(C, sp, 2, K, x_contig.const_data_ptr<float>(),
                                 w_contig.const_data_ptr<float>(), out.mutable_data_ptr<float>(),
-                                N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<float>(*state) : nullptr);
+                                N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<float>(*state) : nullptr,
+                                bias_contig ? dw1d_cptr<float>(*bias_contig) : nullptr);
     return {out, state};
 }
 
-std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda(
+Dw1dBackwardResult dw_1d_causal_back_cuda(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w, const int64_t activation = 0,
-    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt)
+    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt, const bool bias_grad = false)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -203,8 +237,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda(
     const int C = x_contig.size(3);
     const int K = w_contig.size(0);
     STD_TORCH_CHECK(N > 0 && L > 0, "N and L must be positive");
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0),
-                    "C must be 3 or a positive multiple of ", DW1D_C_STEP, " <= ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX,
                     "K must be in [", DW1D_K_MIN, ", ", DW1D_K_MAX, "]");
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C)");
@@ -215,13 +248,17 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
     cudaMemsetAsync(dW.mutable_data_ptr<float>(), 0, (size_t)K * C * sizeof(float), stream);
     auto state = dw1d_saved(grad, preactivation, activation);
+    auto dbias = dw1d_bias_gradient(x, bias_grad);
+    if (dbias)
+        cudaMemsetAsync(dw1d_mptr<float>(*dbias), 0, (size_t)C * sizeof(float), stream);
     dispatch_dX_f32_causal_mt(C, sp, 2, K, w_contig.const_data_ptr<float>(),
                               grad_contig.const_data_ptr<float>(), dX.mutable_data_ptr<float>(),
                               N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<float>(*state) : nullptr);
     dispatch_dW_f32_r_causal_mt(C, sp, 2, K, x_contig.const_data_ptr<float>(),
                                 grad_contig.const_data_ptr<float>(), dW.mutable_data_ptr<float>(),
-                                N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<float>(*state) : nullptr);
-    return std::make_tuple(dX, dW);
+                                N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<float>(*state) : nullptr,
+                                dbias ? dw1d_mptr<float>(*dbias) : nullptr);
+    return {dX, dW, dbias};
 }
 #endif // DW1D_CAUSAL
 #endif // DW1D_DTYPES_F32
@@ -230,7 +267,8 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda(
 template <typename E>
 Dw1dForwardResult dw_1d_causal_cuda_h2(
     const torch::stable::Tensor &x,
-    const torch::stable::Tensor &w, const int64_t activation = 0, const bool save = false)
+    const torch::stable::Tensor &w, const int64_t activation = 0, const bool save = false,
+    const std::optional<torch::stable::Tensor> &bias = std::nullopt)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
@@ -246,8 +284,7 @@ Dw1dForwardResult dw_1d_causal_cuda_h2(
     const int C = x_contig.size(3);
     const int K = w_contig.size(0);
     STD_TORCH_CHECK(N > 0 && L > 0, "N and L must be positive");
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0),
-                    "C must be 3 or a positive multiple of ", DW1D_C_STEP, " <= ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX,
                     "K must be in [", DW1D_K_MIN, ", ", DW1D_K_MAX, "]");
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C)");
@@ -257,18 +294,20 @@ Dw1dForwardResult dw_1d_causal_cuda_h2(
         x_contig.sizes(), x_contig.scalar_type(), std::nullopt, x_contig.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
     auto state = dw1d_save(out, activation, save);
+    auto bias_contig = dw1d_bias(x, bias);
     dispatch_smem_pipe_h2_causal_mt(C, sp, 2, K, dw1d_cptr<E>(x_contig),
                                     dw1d_cptr<E>(w_contig), dw1d_mptr<E>(out),
-                                    N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<E>(*state) : nullptr);
+                                    N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<E>(*state) : nullptr,
+                                    bias_contig ? dw1d_cptr<E>(*bias_contig) : nullptr);
     return {out, state};
 }
 
 template <typename E>
-std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda_h2(
+Dw1dBackwardResult dw_1d_causal_back_cuda_h2(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w, const int64_t activation = 0,
-    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt)
+    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt, const bool bias_grad = false)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
@@ -287,8 +326,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda_
     const int C = x_contig.size(3);
     const int K = w_contig.size(0);
     STD_TORCH_CHECK(N > 0 && L > 0, "N and L must be positive");
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0),
-                    "C must be 3 or a positive multiple of ", DW1D_C_STEP, " <= ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX,
                     "K must be in [", DW1D_K_MIN, ", ", DW1D_K_MAX, "]");
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C)");
@@ -298,19 +336,25 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_causal_back_cuda_
     const int sp[2] = {1, L};
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
     auto state = dw1d_saved(grad, preactivation, activation);
+    auto dbias = dw1d_bias_gradient(x, bias_grad);
     float *dWf = nullptr;
-    cudaMallocAsync(&dWf, (size_t)K * C * sizeof(float), stream);
-    cudaMemsetAsync(dWf, 0, (size_t)K * C * sizeof(float), stream);
+    const long long count = (long long)K * C;
+    const long long total = count + (dbias ? C : 0);
+    cudaMallocAsync(&dWf, total * sizeof(float), stream);
+    cudaMemsetAsync(dWf, 0, total * sizeof(float), stream);
     dispatch_dX_h2_causal_mt(C, sp, 2, K, dw1d_cptr<E>(w_contig),
                              dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX),
                              N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<E>(*state) : nullptr);
     dispatch_dW_h2_r_causal_mt(C, sp, 2, K, dw1d_cptr<E>(x_contig),
                                dw1d_cptr<E>(grad_contig), dWf,
-                               N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<E>(*state) : nullptr);
-    const long long count = (long long)K * C;
-    dw1d_cast_f32_to<<<(count + 255) / 256, 256, 0, stream>>>(dWf, dw1d_mptr<E>(dW), count);
+                               N, stream, Dw1dAxis::W, 1, static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<E>(*state) : nullptr,
+                               dbias ? dWf + count : nullptr);
+    if (dbias)
+        dw1d_cast_gradients<<<(total + 255) / 256, 256, 0, stream>>>(dWf, dw1d_mptr<E>(dW), count, dw1d_mptr<E>(*dbias), C);
+    else
+        dw1d_cast_f32_to<<<(count + 255) / 256, 256, 0, stream>>>(dWf, dw1d_mptr<E>(dW), count);
     cudaFreeAsync(dWf, stream);
-    return std::make_tuple(dX, dW);
+    return {dX, dW, dbias};
 }
 
 #endif // DW1D_CAUSAL
@@ -323,7 +367,9 @@ Dw1dForwardResult dw_1d_fused_cuda(
     const bool use_3d = false,
     const int64_t stride_w = 1,
     const int64_t stride_h = 1,
-    const int64_t activation = 0, const bool save = false)
+    const int64_t activation = 0, const bool save = false,
+    const std::optional<torch::stable::Tensor> &bias_w = std::nullopt,
+    const std::optional<torch::stable::Tensor> &bias_h = std::nullopt)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(w_w.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -355,7 +401,7 @@ Dw1dForwardResult dw_1d_fused_cuda(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_w_contig.size(0);
 
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(sp[rank - 1] > 0 && sp[rank - 2] > 0, "H and W must be positive integers");
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_w_contig.size(1) == C, "Expected w_w to have shape (K, C), but got (", w_w_contig.size(0), ", ", w_w_contig.size(1), ")");
@@ -386,14 +432,18 @@ Dw1dForwardResult dw_1d_fused_cuda(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     auto state = dw1d_save(out, activation, save);
+    auto bias_w_contig = dw1d_bias(x, bias_w);
+    auto bias_h_contig = dw1d_bias(x, bias_h);
     dispatch_fused_wh(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, SBsel,
-                      static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<float>(*state) : nullptr);
+                      static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<float>(*state) : nullptr,
+                      bias_w_contig ? dw1d_cptr<float>(*bias_w_contig) : nullptr,
+                      bias_h_contig ? dw1d_cptr<float>(*bias_h_contig) : nullptr);
     return {out, state};
 }
 #endif // DW1D_DTYPES_F32
 
 #if DW1D_DTYPES_F32
-std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> dw_1d_fused_back_cuda(
+Dw1dFusedBackwardResult dw_1d_fused_back_cuda(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w_w,
@@ -401,7 +451,9 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     const bool use_3d = false,
     const int64_t stride_w = 1,
     const int64_t stride_h = 1, const int64_t activation = 0,
-    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt)
+    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt,
+    const std::optional<torch::stable::Tensor> &bias_w = std::nullopt,
+    const bool bias_grad_w = false, const bool bias_grad_h = false)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(w_w.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -449,7 +501,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_w_contig.size(0);
 
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(sp[rank - 1] > 0 && sp[rank - 2] > 0, "H and W must be positive integers");
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_w_contig.size(1) == C, "Expected w_w to have shape (K, C), but got (", w_w_contig.size(0), ", ", w_w_contig.size(1), ")");
@@ -468,21 +520,26 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     auto state = dw1d_saved(grad, preactivation, activation);
+    auto bias_w_contig = dw1d_bias(x, bias_w);
+    auto dbias_w = dw1d_bias_gradient(x, bias_grad_w);
+    auto dbias_h = dw1d_bias_gradient(x, bias_grad_h);
     dispatch_fused_wh_back(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, SB,
-                           static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<float>(*state) : nullptr);
-    return std::make_tuple(dX, dW_w, dW_h);
+                           static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<float>(*state) : nullptr,
+                           bias_w_contig ? dw1d_cptr<float>(*bias_w_contig) : nullptr,
+                           dbias_w ? dw1d_mptr<float>(*dbias_w) : nullptr, dbias_h ? dw1d_mptr<float>(*dbias_h) : nullptr);
+    return {dX, dW_w, dW_h, dbias_w, dbias_h};
 }
 #endif // DW1D_DTYPES_F32
 
 #if DW1D_DTYPES_F32
-std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda(
+Dw1dBackwardResult dw_1d_back_cuda(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis,
     const bool use_3d = false,
     const int64_t stride = 1, const int64_t activation = 0,
-    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt)
+    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt, const bool bias_grad = false)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -527,7 +584,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(D > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -539,9 +596,11 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     auto state = dw1d_saved(grad, preactivation, activation);
+    auto dbias = dw1d_bias_gradient(x, bias_grad);
     dispatch_back_f32(C, sp, rank, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis, true, (int)stride,
-                      static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<float>(*state) : nullptr);
-    return std::make_tuple(dX, dW);
+                      static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<float>(*state) : nullptr,
+                      dbias ? dw1d_mptr<float>(*dbias) : nullptr);
+    return {dX, dW, dbias};
 }
 #endif // DW1D_DTYPES_F32
 
@@ -597,7 +656,7 @@ torch::stable::Tensor dw_1d_transposed_cuda(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(Din > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -677,7 +736,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_c
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(Dfull > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -709,7 +768,8 @@ Dw1dForwardResult dw_1d_cuda_h2(
     const int axis = 0,
     const bool use_3d = false,
     const int64_t stride = 1,
-    const int64_t activation = 0, const bool save = false)
+    const int64_t activation = 0, const bool save = false,
+    const std::optional<torch::stable::Tensor> &bias = std::nullopt)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
@@ -741,7 +801,7 @@ Dw1dForwardResult dw_1d_cuda_h2(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(D > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -759,8 +819,10 @@ Dw1dForwardResult dw_1d_cuda_h2(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     auto state = dw1d_save(out, activation, save);
+    auto bias_contig = dw1d_bias(x, bias);
     dispatch_smem_pipe_h2_mt(C, sp, rank, K, x_ptr, w_ptr, out_ptr, N, stream, dw_axis, (int)stride,
-                             static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<E>(*state) : nullptr);
+                             static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<E>(*state) : nullptr,
+                             bias_contig ? dw1d_cptr<E>(*bias_contig) : nullptr);
     return {out, state};
 }
 
@@ -772,7 +834,9 @@ Dw1dForwardResult dw_1d_fused_h2_cuda(
     const bool use_3d = false,
     const int64_t stride_w = 1,
     const int64_t stride_h = 1,
-    const int64_t activation = 0, const bool save = false)
+    const int64_t activation = 0, const bool save = false,
+    const std::optional<torch::stable::Tensor> &bias_w = std::nullopt,
+    const std::optional<torch::stable::Tensor> &bias_h = std::nullopt)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(w_w.scalar_type() == Dw1dTorchType<E>::kType);
@@ -804,7 +868,7 @@ Dw1dForwardResult dw_1d_fused_h2_cuda(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_w_contig.size(0);
 
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(sp[rank - 1] > 0 && sp[rank - 2] > 0, "H and W must be positive integers");
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_w_contig.size(1) == C, "Expected w_w to have shape (K, C), but got (", w_w_contig.size(0), ", ", w_w_contig.size(1), ")");
@@ -830,13 +894,17 @@ Dw1dForwardResult dw_1d_fused_h2_cuda(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     auto state = dw1d_save(out, activation, save);
+    auto bias_w_contig = dw1d_bias(x, bias_w);
+    auto bias_h_contig = dw1d_bias(x, bias_h);
     dispatch_fused_wh_h2(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, out_ptr, N, stream, SBsel,
-                         static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<E>(*state) : nullptr);
+                         static_cast<Dw1dActivation>(activation), state ? dw1d_mptr<E>(*state) : nullptr,
+                         bias_w_contig ? dw1d_cptr<E>(*bias_w_contig) : nullptr,
+                         bias_h_contig ? dw1d_cptr<E>(*bias_h_contig) : nullptr);
     return {out, state};
 }
 
 template <typename E>
-std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> dw_1d_fused_back_h2_cuda(
+Dw1dFusedBackwardResult dw_1d_fused_back_h2_cuda(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w_w,
@@ -844,7 +912,9 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     const bool use_3d = false,
     const int64_t stride_w = 1,
     const int64_t stride_h = 1, const int64_t activation = 0,
-    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt)
+    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt,
+    const std::optional<torch::stable::Tensor> &bias_w = std::nullopt,
+    const bool bias_grad_w = false, const bool bias_grad_h = false)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(w_w.scalar_type() == Dw1dTorchType<E>::kType);
@@ -892,7 +962,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_w_contig.size(0);
 
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(sp[rank - 1] > 0 && sp[rank - 2] > 0, "H and W must be positive integers");
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_w_contig.size(1) == C, "Expected w_w to have shape (K, C), but got (", w_w_contig.size(0), ", ", w_w_contig.size(1), ")");
@@ -911,20 +981,25 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor> 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     auto state = dw1d_saved(grad, preactivation, activation);
+    auto bias_w_contig = dw1d_bias(x, bias_w);
+    auto dbias_w = dw1d_bias_gradient(x, bias_grad_w);
+    auto dbias_h = dw1d_bias_gradient(x, bias_grad_h);
     dispatch_fused_wh_back_h2(C, sp, rank, K, (int)stride_w, (int)stride_h, x_ptr, w_w_ptr, w_h_ptr, grad_ptr, dX_ptr, dW_w_ptr, dW_h_ptr, N, stream, SB,
-                              static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<E>(*state) : nullptr);
-    return std::make_tuple(dX, dW_w, dW_h);
+                              static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<E>(*state) : nullptr,
+                              bias_w_contig ? dw1d_cptr<E>(*bias_w_contig) : nullptr,
+                              dbias_w ? dw1d_mptr<E>(*dbias_w) : nullptr, dbias_h ? dw1d_mptr<E>(*dbias_h) : nullptr);
+    return {dX, dW_w, dW_h, dbias_w, dbias_h};
 }
 
 template <typename E>
-std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_h2(
+Dw1dBackwardResult dw_1d_back_cuda_h2(
     const torch::stable::Tensor &grad,
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis,
     const bool use_3d = false,
     const int64_t stride = 1, const int64_t activation = 0,
-    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt)
+    const std::optional<torch::stable::Tensor> &preactivation = std::nullopt, const bool bias_grad = false)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
@@ -968,7 +1043,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_h2(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(D > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -980,9 +1055,11 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_back_cuda_h2(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
     auto state = dw1d_saved(grad, preactivation, activation);
+    auto dbias = dw1d_bias_gradient(x, bias_grad);
     dispatch_back_h2_mt(C, sp, rank, K, x_ptr, w_ptr, dX_ptr, dW_ptr, grad_ptr, N, stream, dw_axis, (int)stride,
-                        static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<E>(*state) : nullptr);
-    return std::make_tuple(dX, dW);
+                        static_cast<Dw1dActivation>(activation), state ? dw1d_cptr<E>(*state) : nullptr,
+                        dbias ? dw1d_mptr<E>(*dbias) : nullptr);
+    return {dX, dW, dbias};
 }
 
 // ---- transposed / upsampling, 16-bit (mirrors the f32 pair above) ---------------------
@@ -1026,7 +1103,7 @@ torch::stable::Tensor dw_1d_transposed_h2_cuda(
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(Din > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -1099,7 +1176,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
     int C = use_3d ? x_contig.size(4) : x_contig.size(3);
     int K = w_contig.size(0);
 
-    STD_TORCH_CHECK(C == 3 || (C > 0 && C <= DW1D_C_MAX && C % DW1D_C_STEP == 0), "C must be 3 or a positive multiple of ", DW1D_C_STEP, " less than or equal to ", DW1D_C_MAX);
+    dw1d_check_channels(C);
     STD_TORCH_CHECK(Dfull > 0, "D must be a positive integer");
     STD_TORCH_CHECK(K >= DW1D_K_MIN && K <= DW1D_K_MAX, "K must be >= ", DW1D_K_MIN, ", and <= ", DW1D_K_MAX);
     STD_TORCH_CHECK(w_contig.size(1) == C, "Expected w to have shape (K, C), but got (", w_contig.size(0), ", ", w_contig.size(1), ")");
@@ -1134,40 +1211,40 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
 STABLE_TORCH_LIBRARY(flash_depthwise, m)
 {
 #if DW1D_DTYPES_F32
-    m.def("dw_1d(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
+    m.def("dw_1d(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
 #if DW1D_CAUSAL
-    m.def("dw_1d_causal(Tensor x, Tensor w, int activation=0, bool save=False) -> (Tensor, Tensor?)");
-    m.def("dw_1d_causal_back(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
+    m.def("dw_1d_causal(Tensor x, Tensor w, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_causal_back(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
 #endif
 #endif
 #if DW1D_DTYPES_FP16
 #if DW1D_CAUSAL
-    m.def("dw_1d_causal_half(Tensor x, Tensor w, int activation=0, bool save=False) -> (Tensor, Tensor?)");
-    m.def("dw_1d_causal_back_half(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
+    m.def("dw_1d_causal_half(Tensor x, Tensor w, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_causal_back_half(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
 #endif
-    m.def("dw_1d_half_pipe(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
-    m.def("dw_1d_fused_half(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
-    m.def("dw_1d_fused_back_half(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor, Tensor)");
-    m.def("dw_1d_back_half(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
+    m.def("dw_1d_half_pipe(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_half(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False, Tensor? bias_w=None, Tensor? bias_h=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_back_half(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None, Tensor? bias_w=None, bool bias_grad_w=False, bool bias_grad_h=False) -> (Tensor, Tensor, Tensor, Tensor?, Tensor?)");
+    m.def("dw_1d_back_half(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
     m.def("dw_1d_transposed_half(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
     m.def("dw_1d_transposed_back_half(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
 #endif
 #if DW1D_DTYPES_F32
-    m.def("dw_1d_fused(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
-    m.def("dw_1d_fused_back(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor, Tensor)");
-    m.def("dw_1d_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
+    m.def("dw_1d_fused(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False, Tensor? bias_w=None, Tensor? bias_h=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_back(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None, Tensor? bias_w=None, bool bias_grad_w=False, bool bias_grad_h=False) -> (Tensor, Tensor, Tensor, Tensor?, Tensor?)");
+    m.def("dw_1d_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
     m.def("dw_1d_transposed(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
     m.def("dw_1d_transposed_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
 #endif
 #if DW1D_DTYPES_BF16
 #if DW1D_CAUSAL
-    m.def("dw_1d_causal_bf16(Tensor x, Tensor w, int activation=0, bool save=False) -> (Tensor, Tensor?)");
-    m.def("dw_1d_causal_back_bf16(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
+    m.def("dw_1d_causal_bf16(Tensor x, Tensor w, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_causal_back_bf16(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
 #endif
-    m.def("dw_1d_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
-    m.def("dw_1d_fused_bf16(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False) -> (Tensor, Tensor?)");
-    m.def("dw_1d_fused_back_bf16(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor, Tensor)");
-    m.def("dw_1d_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, Tensor? preactivation=None) -> (Tensor, Tensor)");
+    m.def("dw_1d_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_bf16(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False, Tensor? bias_w=None, Tensor? bias_h=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_back_bf16(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None, Tensor? bias_w=None, bool bias_grad_w=False, bool bias_grad_h=False) -> (Tensor, Tensor, Tensor, Tensor?, Tensor?)");
+    m.def("dw_1d_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
     m.def("dw_1d_transposed_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
     m.def("dw_1d_transposed_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
 #endif

@@ -34,7 +34,7 @@ if not torch.cuda.is_available():
 DEV = "cuda"
 
 
-def ref_dw1d(x_nhwc, w_kc, axis, stride):
+def ref_dw1d(x_nhwc, w_kc, axis, stride, bias=None):
     """Reference along one spatial axis of an NHWC or NZHWC tensor."""
     rank = x_nhwc.ndim - 2
     c = x_nhwc.shape[-1]
@@ -49,16 +49,17 @@ def ref_dw1d(x_nhwc, w_kc, axis, stride):
     strides = [1] * rank
     strides[-1 - axis] = stride
     conv = F.conv3d if rank == 3 else F.conv2d
-    out = conv(F.pad(x, padding), weight, stride=strides, groups=c)
+    out = conv(F.pad(x, padding), weight, bias=bias, stride=strides, groups=c)
     return out.movedim(1, -1).contiguous()
 
 
-def ref_dw1d_causal(x_nlc, w_kc):
+def ref_dw1d_causal(x_nlc, w_kc, bias=None):
     n, length, channels = x_nlc.shape
     k = w_kc.shape[0]
     out = F.conv1d(
         x_nlc.transpose(1, 2).contiguous(),
         w_kc.t().contiguous().unsqueeze(1),
+        bias=bias,
         padding=k - 1,
         groups=channels,
     )[..., :length]
@@ -159,6 +160,193 @@ def activation_reference(value, dtype, activation):
     elif activation == "silu":
         value = F.silu(value)
     return value.float()
+
+
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+@pytest.mark.parametrize("activation", [None, "relu", "silu"])
+@pytest.mark.parametrize("channels", [3, 32], ids=["c3", "c32"])
+@pytest.mark.parametrize("stride", [1, 2, 3, 4], ids=["s1", "s2", "s3", "s4"])
+@pytest.mark.parametrize(
+    "kind,spatial,axis",
+    [
+        ("single", (3, 7), 0),
+        ("single", (2, 3, 7), 2),
+        ("causal", (7,), 0),
+        ("fused", (3, 7), 0),
+        ("fused", (2, 3, 7), 0),
+    ],
+)
+def test_bias_forward_backward(
+    dtype, activation, channels, kind, spatial, axis, stride
+):
+    if kind == "causal" and stride != 1:
+        pytest.skip("causal convolution uses stride 1")
+    torch.manual_seed(17)
+    batch = 17 if kind == "fused" else 1
+    x = (
+        torch.randn(batch, *spatial, channels, device=DEV, dtype=dtype) * 0.25
+    ).requires_grad_()
+    weight = (torch.randn(4, channels, device=DEV, dtype=dtype) * 0.25).requires_grad_()
+    bias = torch.randn(channels, device=DEV, dtype=dtype, requires_grad=True)
+    tensors = [x, weight, bias]
+    references = [tensor.detach().float().requires_grad_() for tensor in tensors]
+    ref_x, ref_weight, ref_bias = references
+    if kind == "causal":
+        got = dw_1d_causal(x, weight, activation=activation, bias=bias)
+        expected = ref_dw1d_causal(ref_x, ref_weight, ref_bias)
+    elif kind == "fused":
+        weight_h = torch.randn_like(weight, requires_grad=True)
+        bias_h = torch.randn_like(bias, requires_grad=True)
+        ref_h = weight_h.detach().float().requires_grad_()
+        ref_bias_h = bias_h.detach().float().requires_grad_()
+        tensors.extend([weight_h, bias_h])
+        references.extend([ref_h, ref_bias_h])
+        stride_h = 1 if stride in (2, 4) else stride
+        got = dw_1d_fused(
+            x,
+            weight,
+            weight_h,
+            len(spatial) == 3,
+            stride,
+            stride_h,
+            activation=activation,
+            bias_w=bias,
+            bias_h=bias_h,
+        )
+        mid = ref_dw1d(ref_x, ref_weight, 0, stride, ref_bias).to(dtype).float()
+        expected = ref_dw1d(mid, ref_h, 1, stride_h, ref_bias_h)
+    else:
+        got = dw_1d(
+            x, weight, axis, len(spatial) == 3, stride, activation=activation, bias=bias
+        )
+        expected = ref_dw1d(ref_x, ref_weight, axis, stride, ref_bias)
+    check_even_result(
+        got, activation_reference(expected, dtype, activation), tensors, references
+    )
+
+
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+@pytest.mark.parametrize("mask", [0, 1, 2, 3])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_bias_fused_optional_axes(dtype, mask, compiled):
+    torch.manual_seed(19)
+    x = torch.randn(17, 3, 7, 3, device=DEV, dtype=dtype, requires_grad=True)
+    weight_w = torch.randn(4, 3, device=DEV, dtype=dtype, requires_grad=True)
+    weight_h = torch.randn_like(weight_w, requires_grad=True)
+    bias_w = (
+        torch.randn(3, device=DEV, dtype=dtype, requires_grad=True)
+        if mask & 1
+        else None
+    )
+    bias_h = (
+        torch.randn(3, device=DEV, dtype=dtype, requires_grad=True)
+        if mask & 2
+        else None
+    )
+    tensors = [
+        tensor
+        for tensor in (x, weight_w, weight_h, bias_w, bias_h)
+        if tensor is not None
+    ]
+    cloned = [tensor.detach().clone().requires_grad_() for tensor in tensors]
+    ref_x, ref_w, ref_h = cloned[:3]
+    ref_bw = cloned[3] if mask & 1 else None
+    ref_bh = cloned[-1] if mask & 2 else None
+    if compiled:
+        torch.compiler.reset()
+    operation = (
+        torch.compile(dw_1d_fused, backend="aot_eager", fullgraph=True)
+        if compiled
+        else dw_1d_fused
+    )
+    got = operation(
+        x, weight_w, weight_h, activation="silu", bias_w=bias_w, bias_h=bias_h
+    )
+    expected = dw_1d(
+        dw_1d(ref_x, ref_w, bias=ref_bw), ref_h, axis=1, activation="silu", bias=ref_bh
+    )
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+    gradient = torch.randn_like(got)
+    actual_gradients = torch.autograd.grad(got, tensors, gradient)
+    expected_gradients = torch.autograd.grad(expected, cloned, gradient)
+    tolerance = 1e-4 if dtype == torch.float32 else 3e-2
+    for actual, expected in zip(actual_gradients, expected_gradients):
+        torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+def test_bias_frozen_w_recomputation(dtype):
+    x = torch.zeros(1, 3, 7, 3, device=DEV, dtype=dtype)
+    weight_w = torch.randn(4, 3, device=DEV, dtype=dtype)
+    weight_h = torch.randn_like(weight_w, requires_grad=True)
+    bias_w = torch.tensor([1.0, -2.0, 3.0], device=DEV, dtype=dtype)
+    got = dw_1d_fused(x, weight_w, weight_h, bias_w=bias_w)
+    ref_h = weight_h.detach().float().requires_grad_()
+    mid = ref_dw1d(x.float(), weight_w.float(), 0, 1, bias_w.float()).to(dtype).float()
+    expected = ref_dw1d(mid, ref_h, 1, 1)
+    check_even_result(got, expected, [weight_h], [ref_h])
+    assert bias_w.grad is None
+
+
+@pytest.mark.parametrize("activation", [None, "relu", "silu"])
+def test_bias_only_compile(activation):
+    x = torch.zeros(1, 3, 7, 3, device=DEV)
+    weight = torch.randn(4, 3, device=DEV)
+    bias = torch.tensor([-1.0, 0.5, 2.0], device=DEV, requires_grad=True)
+    function = lambda input, taps, offset: dw_1d(
+        input, taps, activation=activation, bias=offset
+    )
+    expected = function(x, weight, bias)
+    expected_gradient = torch.autograd.grad(expected.sum(), bias)[0]
+    compiled = torch.compile(function, backend="aot_eager", fullgraph=True)
+    got = compiled(x, weight, bias)
+    torch.testing.assert_close(got, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(got.sum(), bias)[0], expected_gradient
+    )
+
+
+@pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
+def test_bias_module_autocast_antialias(dtype):
+    module = DepthwiseConv1d(3, 2, antialias=3, activation="silu").to(DEV)
+    assert module.bias is not None and module.bias.shape == (3,)
+    assert DepthwiseConv1d(3, 4, bias=False).bias is None
+    x = torch.randn(1, 3, 7, 3, device=DEV)
+    with torch.autocast("cuda", dtype=dtype, enabled=dtype != torch.float32):
+        got = module(x)
+    expected = dw_1d(
+        x.to(dtype), module.taps(dtype), activation="silu", bias=module.bias.to(dtype)
+    )
+    torch.testing.assert_close(got, expected)
+    gradients = torch.autograd.grad(got.sum(), tuple(module.parameters()))
+    assert all(gradient.dtype == torch.float32 for gradient in gradients)
+
+
+@pytest.mark.parametrize("case", ["shape", "channels", "dtype", "device"])
+def test_bias_invalid_input(case):
+    x = torch.zeros(1, 3, 7, 3, device=DEV)
+    weight = torch.randn(4, 3, device=DEV)
+    biases = {
+        "shape": torch.zeros(1, 3, device=DEV),
+        "channels": torch.zeros(4, device=DEV),
+        "dtype": torch.zeros(3, device=DEV, dtype=torch.float16),
+        "device": torch.zeros(3),
+    }
+    with pytest.raises(RuntimeError, match="bias"):
+        dw_1d(x, weight, bias=biases[case])
+
+
+def test_bias_noncontiguous_view():
+    x = torch.zeros(1, 3, 7, 3, device=DEV)
+    weight = torch.randn(4, 3, device=DEV)
+    storage = torch.randn(6, device=DEV, requires_grad=True)
+    bias = storage[::2]
+    assert not bias.is_contiguous()
+    output = dw_1d(x, weight, bias=bias)
+    torch.testing.assert_close(output, bias.expand_as(output))
+    output.sum().backward()
+    expected = torch.tensor([21.0, 0.0, 21.0, 0.0, 21.0, 0.0], device=DEV)
+    torch.testing.assert_close(storage.grad, expected)
 
 
 @pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
@@ -348,7 +536,7 @@ def test_even_k_probe_alignment():
 @pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
 def test_even_k_probe_module(dtype):
     x = torch.randn(1, 3, 7, 3, device=DEV, dtype=dtype)
-    module = DepthwiseConv1d(3, 2, antialias=3).to(device=DEV, dtype=dtype)
+    module = DepthwiseConv1d(3, 2, antialias=3, bias=False).to(device=DEV, dtype=dtype)
     torch.testing.assert_close(
         module(x), EVEN_FORWARD_OPS[dtype](x, module.taps(dtype))
     )
@@ -512,7 +700,7 @@ def test_depthwise_antialias_matches_blur_reference(stride):
     x = rand_nhwc(n, h, w, c)
     wt = torch.randn(k, c, device=DEV)
 
-    mod = DepthwiseConv1d(c, k, axis=0, stride=stride, antialias=3).to(DEV)
+    mod = DepthwiseConv1d(c, k, axis=0, stride=stride, antialias=3, bias=False).to(DEV)
     mod.weight.data.copy_(wt.t().unsqueeze(1))
     got = mod(x)
 
@@ -1390,7 +1578,7 @@ def test_transposed_bf16(axis, stride):
 
 def test_module_autocast_bf16():
     n, h, w, c, k = 2, 32, 64, 64, 9
-    mod = DepthwiseConv1d(c, k, axis=0).to(DEV)
+    mod = DepthwiseConv1d(c, k, axis=0, bias=False).to(DEV)
     x = rand_nhwc(n, h, w, c)
     with torch.autocast("cuda", dtype=torch.bfloat16):
         got = mod(x)

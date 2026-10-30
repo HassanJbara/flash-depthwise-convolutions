@@ -13,7 +13,7 @@ stride = 1
 dw = DepthwiseConv1d(channels=channels,  kernel_size=kernel, stride=stride)
 
 dw_torch = nn.Conv2d(in_channels=channels, out_channels=channels, kernel_size=(1, kernel), stride=stride, 
-                        padding=(0, (kernel - 1) // 2), groups=channels, bias=False,)
+                        padding=(0, (kernel - 1) // 2), groups=channels, bias=True,)
 
 dw.load_state_dict(dw_torch.state_dict())
 
@@ -34,11 +34,31 @@ In the causal case this is equivalent to [causal-conv1d](https://github.com/Dao-
 - PyTorch compatible modules: `DepthwiseConv1d` for the 1D convolution operation itself, `SeparableDepthwiseConv` for a composition of separable 1D convolutions on multiple axes.
 - Loads state dictionaries from equivalent PyTorch depthwise convolution modules.
 - Backward pass support for training.
+- Optional per-channel bias in ordinary, causal, and fused convolutions, including bias gradients.
 - Dtypes: `float32`, `float16`, and `bfloat16`.
+
+## Bias
+
+Functional operations remain bias-free unless an optional `[C]` tensor is supplied:
+
+```python
+y = dw_1d(x, weight, bias=bias)
+y = dw_1d_causal(tokens, weight, bias=bias)
+y = dw_1d_fused(x, weight_w, weight_h, bias_w=bias_w, bias_h=bias_h)
+```
+
+Bias must match the input device and dtype. It is added to the FP32 convolution
+accumulator before output rounding and optional activation. Fused passes have
+independent biases, with activation only after the final axis. Bias selection is
+runtime; it does not multiply the generated kernel families.
+
+`DepthwiseConv1d` and `SeparableDepthwiseConv` default to `bias=True`, matching
+PyTorch convolution modules. Use `bias=False` for the previous behavior and for
+strictly loading older bias-free state dictionaries. Module autocast casts bias
+differentiably, just like weights. Transposed operations remain bias-free.
 
 ## Limitations
 
-- Bias not supported yet.
 - Only supports channels-last memory format.
 - Only supports depthwise convolutions (groups must equal the number of channels).
 - Supported strides are 1, 2, 3, 4.
@@ -63,13 +83,16 @@ TORCH_CUDA_ARCH_LIST="X.X" python -m build -v --wheel --no-isolation
 Where `TORCH_CUDA_ARCH_LIST` specifies the CUDA architectures to build for, e.g., "8.0" for Ampere GPUs (not necessary but recommended). After building you can install the wheel produced in the `dist` directory. To control the build process there are multiple helpful flags:
 
 - `DW1D_K_MIN` and `DW1D_K_MAX`: Minimum and maximum kernel size to be compiled.
-- `DW1D_C_STEP` and `DW1D_C_MAX`: Step and maximum number of channels. The minimum channel count is always 3 as a special case and currently it is always compiled.
+- `DW1D_C_MIN`, `DW1D_C_STEP`, and `DW1D_C_MAX`: Minimum, step, and maximum of the regular channel walk. The minimum and step must be positive multiples of 32; both default to 32. C=3 is a separate specialization and is always compiled, regardless of `DW1D_C_MIN`. For example, min 64, step 32, max 128 compiles C=3,64,96,128. `DW1D_C_MAX=3` selects only the C=3 specialization.
 - `DW1D_S_VALUES`: Stride values to be supported as a list. Using values larger than 4 is untested.
-- `DW1D_DTYPES`: Data types to be compiled as a list. Options: `float32`, `float16`, `bfloat16`.
-- `DW1D_ACTIVATIONS`: Activation functions to be compiled as a list. Options: `relu`, `gelu`, `none`.
+- `DW1D_DTYPES`: Data types to be compiled as a list. Options: `f32`, `fp16`, `bf16`.
+- `DW1D_ACTIVATIONS`: Activation functions to be compiled as a list. Options: `relu`, `silu`, `none`.
 - `DW1D_CAUSAL`: Boolean flag to compile causal convolutions or not.
 
 Before the compilation starts, the script `gen_slices.py` generates the necessary slices for a parallel compilation depending on the specified configuration. Note that compilation runs in parallel and uses a lot of RAM (~64-80 GB). It also takes a while to complete, depending on configuration and number of cores.
+
+Set `DW1D_C_MIN=64` for package builds, pass `--c-min 64` directly to the generator,
+or use `make slices C_MIN=64`. C=3 remains included in all three cases.
 
 ## Performance
 

@@ -55,8 +55,16 @@ def _check_tensors(x, weights, dtype):
         torch._check(weight.dim() == 2 and weight.shape[1] == x.shape[-1])
 
 
-def _forward_fake(x, weights, shape, dtype, activation, save):
+def _check_biases(x, biases):
+    for bias in biases:
+        if bias is not None:
+            torch._check(bias.dim() == 1 and bias.shape[0] == x.shape[-1])
+            torch._check(bias.dtype == x.dtype and bias.device == x.device)
+
+
+def _forward_fake(x, weights, shape, dtype, activation, save, biases=()):
     _check_tensors(x, weights, dtype)
+    _check_biases(x, biases)
     torch._check(activation in (0, 1, 2))
     return x.new_empty(shape), x.new_empty(shape) if activation and save else None
 
@@ -81,7 +89,7 @@ def _register_conv(name, back_name, dtype, kind):
         return
     if kind == "single":
 
-        def forward_fake(x, w, axis, use_3d, stride=1, activation=0, save=False):
+        def forward_fake(x, w, axis, use_3d, stride=1, activation=0, save=False, bias=None):
             return _forward_fake(
                 x,
                 (w,),
@@ -89,12 +97,13 @@ def _register_conv(name, back_name, dtype, kind):
                 dtype,
                 activation,
                 save,
+                (bias,),
             )
 
         def backward_fake(
-            grad, x, w, axis, use_3d, stride=1, activation=0, preactivation=None
+            grad, x, w, axis, use_3d, stride=1, activation=0, preactivation=None, bias_grad=False
         ):
-            return _back_fake(
+            gradients = _back_fake(
                 grad,
                 x,
                 (w,),
@@ -103,10 +112,12 @@ def _register_conv(name, back_name, dtype, kind):
                 activation,
                 preactivation,
             )
+            return (*gradients, x.new_empty((x.shape[-1],)) if bias_grad else None)
     elif kind == "fused":
 
         def forward_fake(
-            x, w_w, w_h, use_3d, stride_w=1, stride_h=1, activation=0, save=False
+            x, w_w, w_h, use_3d, stride_w=1, stride_h=1, activation=0, save=False,
+            bias_w=None, bias_h=None
         ):
             torch._check(w_w.shape == w_h.shape)
             return _forward_fake(
@@ -116,6 +127,7 @@ def _register_conv(name, back_name, dtype, kind):
                 dtype,
                 activation,
                 save,
+                (bias_w, bias_h),
             )
 
         def backward_fake(
@@ -128,8 +140,12 @@ def _register_conv(name, back_name, dtype, kind):
             stride_h=1,
             activation=0,
             preactivation=None,
+            bias_w=None,
+            bias_grad_w=False,
+            bias_grad_h=False,
         ):
-            return _back_fake(
+            _check_biases(x, (bias_w,))
+            gradients = _back_fake(
                 grad,
                 x,
                 (w_w, w_h),
@@ -138,21 +154,33 @@ def _register_conv(name, back_name, dtype, kind):
                 activation,
                 preactivation,
             )
+            return (
+                *gradients,
+                x.new_empty((x.shape[-1],)) if bias_grad_w else None,
+                x.new_empty((x.shape[-1],)) if bias_grad_h else None,
+            )
     else:
 
-        def forward_fake(x, w, activation=0, save=False):
+        def forward_fake(x, w, activation=0, save=False, bias=None):
             torch._check(x.dim() == 4 and x.shape[1] == 1)
-            return _forward_fake(x, (w,), x.shape, dtype, activation, save)
+            return _forward_fake(x, (w,), x.shape, dtype, activation, save, (bias,))
 
-        def backward_fake(grad, x, w, activation=0, preactivation=None):
-            return _back_fake(grad, x, (w,), x.shape, dtype, activation, preactivation)
+        def backward_fake(grad, x, w, activation=0, preactivation=None, bias_grad=False):
+            gradients = _back_fake(grad, x, (w,), x.shape, dtype, activation, preactivation)
+            return (*gradients, x.new_empty((x.shape[-1],)) if bias_grad else None)
 
     def setup(ctx, inputs, output):
         ctx.tensor_count = 3 if kind == "fused" else 2
-        ctx.params = inputs[ctx.tensor_count : -1]
+        ctx.bias_count = 2 if kind == "fused" else 1
+        ctx.input_count = len(inputs)
+        biases = inputs[-ctx.bias_count :]
+        ctx.bias_present = tuple(bias is not None for bias in biases)
+        ctx.params = inputs[ctx.tensor_count : -ctx.bias_count - 1]
         ctx.has_state = output[1] is not None
         ctx.save_for_backward(
-            *inputs[: ctx.tensor_count], *((output[1],) if ctx.has_state else ())
+            *inputs[: ctx.tensor_count],
+            *(bias for bias in biases if bias is not None),
+            *((output[1],) if ctx.has_state else ()),
         )
         if ctx.has_state:
             ctx.mark_non_differentiable(output[1])
@@ -160,14 +188,30 @@ def _register_conv(name, back_name, dtype, kind):
 
     def backward(ctx, grad, grad_state):
         if grad is None:
-            return (None,) * (ctx.tensor_count + len(ctx.params) + 1)
+            return (None,) * ctx.input_count
         saved = ctx.saved_tensors
         tensors = saved[: ctx.tensor_count]
         state = saved[-1] if ctx.has_state else None
-        gradients = getattr(torch.ops.flash_depthwise, back_name)(
-            grad, *tensors, *ctx.params, state
+        offset = ctx.tensor_count
+        biases = []
+        for present in ctx.bias_present:
+            biases.append(saved[offset] if present else None)
+            offset += present
+        requested = tuple(
+            present
+            and ctx.input_count - ctx.bias_count + index < len(ctx.needs_input_grad)
+            and ctx.needs_input_grad[ctx.input_count - ctx.bias_count + index]
+            for index, present in enumerate(ctx.bias_present)
         )
-        return (*gradients, *((None,) * (len(ctx.params) + 1)))
+        bias_args = (biases[0], *requested) if kind == "fused" else requested
+        gradients = getattr(torch.ops.flash_depthwise, back_name)(
+            grad, *tensors, *ctx.params, state, *bias_args
+        )
+        return (
+            *gradients[: ctx.tensor_count],
+            *((None,) * (len(ctx.params) + 1)),
+            *gradients[ctx.tensor_count :],
+        )
 
     torch.library.register_fake("flash_depthwise::" + name, forward_fake)
     torch.library.register_fake("flash_depthwise::" + back_name, backward_fake)

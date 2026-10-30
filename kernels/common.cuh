@@ -16,6 +16,16 @@
 
 #include "dw_1d_config.gen.cuh"
 
+#ifndef DW1D_C_MIN
+#define DW1D_C_MIN 32
+#endif
+
+constexpr bool dw1d_channels_supported(int channels)
+{
+    return channels == 3 || (channels >= DW1D_C_MIN && channels <= DW1D_C_MAX &&
+                             (channels - DW1D_C_MIN) % DW1D_C_STEP == 0);
+}
+
 #define CT 32 // channels per block-x (one warp), coalesced in NHWC
 
 #ifndef RXV
@@ -81,6 +91,17 @@ enum class Dw1dActivation
     Silu,
 };
 
+template <typename E>
+static __global__ void dw1d_cast_gradients(const float *__restrict__ src, E *__restrict__ weights,
+                                           long long weightCount, E *__restrict__ bias, int channels)
+{
+    const long long index = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < weightCount)
+        weights[index] = Dw1dPair<E>::from_f(src[index]);
+    else if (index < weightCount + channels)
+        bias[index - weightCount] = Dw1dPair<E>::from_f(src[index]);
+}
+
 template <Dw1dActivation Activation>
 struct Dw1dActivationTag
 {
@@ -131,7 +152,7 @@ static __device__ __forceinline__ E dw1d_load_grad(const E *grad, const E *preac
         return Dw1dPair<E>::to_f(preactivation[index]) <= 0.f ? Dw1dPair<E>::from_f(0.f) : grad[index];
     else
         return Dw1dPair<E>::from_f(dw1d_activation_grad<Activation>(Dw1dPair<E>::to_f(preactivation[index]),
-                                                                   Dw1dPair<E>::to_f(grad[index])));
+                                                                    Dw1dPair<E>::to_f(grad[index])));
 }
 
 template <Dw1dActivation Activation, typename E>
@@ -158,7 +179,7 @@ static __device__ __forceinline__ typename Dw1dPair<E>::P dw1d_load_grad_pair(
         const float2 value = Tr::to_f2(saved[index]);
         const float2 upstream = Tr::to_f2(grad[index]);
         return Tr::from_f2(make_float2(dw1d_activation_grad<Activation>(value.x, upstream.x),
-                                      dw1d_activation_grad<Activation>(value.y, upstream.y)));
+                                       dw1d_activation_grad<Activation>(value.y, upstream.y)));
     }
 }
 
@@ -184,8 +205,8 @@ static __device__ __forceinline__ typename Dw1dPair<E>::P dw1d_activate_pair(
     return Tr::from_f2(make_float2(dw1d_activate<Activation>(rounded.x), dw1d_activate<Activation>(rounded.y)));
 }
 
-constexpr int dw1d_cbf(int C) { return (C < CT) ? C : CT; }             // channels/block, f32
-constexpr int dw1d_cbh(int C) { return ((C / 2) < CT) ? (C / 2) : CT; } // half2-channels/block, h2
+constexpr int dw1d_cbf(int C) { return (C < CT) ? C : CT; }               // channels/block, f32
+constexpr int dw1d_cbh(int C) { return C % (2 * CT) == 0 ? CT : CT / 2; } // half2-channels/block, h2
 // working-axis tile count (blockDim.y). Clamped to >=1 so tiny D (D<RX) still launches one tile
 // (its DB=RX>D positions are covered by the in-kernel bounds guards + ceil-div grid.y). Caps at TX,
 // so DB=TX*RX is the per-block span for any D>=TX*RX and larger D is covered by extra grid.y tiles.

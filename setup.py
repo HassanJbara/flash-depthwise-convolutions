@@ -25,6 +25,7 @@ _gen_slices_spec.loader.exec_module(gen_slices)
 k_min = int(os.environ.get("DW1D_K_MIN", 2))
 k_max = int(os.environ.get("DW1D_K_MAX", 128))
 k_bucket_size = int(os.environ.get("DW1D_K_BUCKET_SIZE", 8))
+c_min = int(os.environ.get("DW1D_C_MIN", 32))
 c_step = int(os.environ.get("DW1D_C_STEP", 32))
 c_max = int(os.environ.get("DW1D_C_MAX", 256))
 s_values = [
@@ -42,6 +43,7 @@ gen_slices.main(
     k_max=k_max,
     c_step=c_step,
     c_max=c_max,
+    c_min=c_min,
     s_values=s_values,
     k_bucket_size=k_bucket_size,
     dtypes=dtypes,

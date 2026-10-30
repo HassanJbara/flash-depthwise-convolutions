@@ -7,6 +7,36 @@ and `dX[N][D][D][C]`. Axis-generic (W/H/Z) via the same `Dw1dAxis` template as t
 The sliced standalone backward dispatchers accept independent spatial extents and per-axis stride
 via `Dw1dExtents`, including non-square 2D and non-cubic 3D shapes.
 
+## Optional bias gradient
+
+Combined single-line/coarsened kernels, separate dW kernels, and scalar C=3
+backward accept a trailing optional FP32 `dbias` accumulator after saved state.
+It reduces activation-corrected upstream gradients over batch and all output
+spatial positions. It is not derived from dW, and ordinary dX gather is unchanged.
+
+Separate dW sums cached gradient values once, outside its KC loop. Combined
+backward owns input tiles, so overlapping staged gradient halos are not reduced
+indiscriminately: output `o` belongs to the tile containing `o*S`. Coarsened
+blocks accumulate across their valid lines before one global flush. Packed
+partials use separate float planes for adjacent real channels.
+
+Bias scratch is added to dynamic shared memory only when requested. Existing
+barriers are reused. FP16/BF16 accumulate into FP32 space appended to the existing
+weight-gradient allocation and cast weights/bias once at the outer boundary.
+No requested bias gradient means no extra allocation, zeroing, cast, or reduction.
+Caller-owned accumulation helpers require initialized accumulators as before.
+
+Raw ordinary/causal backward operators now return `(dX, dW, dbias)`; the final
+value is `None` unless `bias_grad=True`. Public autograd supplies this flag only
+for a trainable supplied bias. Frozen biases still participate in forward, and
+bias-only activated training still saves the required preactivation. Fake
+registrations and `torch.compile` follow the same optional-output contract.
+
+On sampled L40S K=9 small coarsened workloads, requesting dbias added roughly
+2-3 microseconds (about 7-8%), including its accumulator initialization. Sampled
+large single-line/split cases were near baseline; one BF16 split case added about
+1.3%. These focused results do not replace the historical tuning tables below.
+
 ## Optional activation backward
 
 Combined dX+dW kernels (single-line and coarsened), separate dX/dW kernels, and

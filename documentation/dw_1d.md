@@ -5,6 +5,29 @@ Op: 1D depthwise conv along ONE spatial axis of an NHWC tensor (2D `x[N][H][W][C
 `left = (K-1)//2`, `right = K-1-left`, stride
 `S` in {1,2,3,4}. Spatial extents are independent — nothing requires `H==W`.
 
+## Optional bias
+
+Forward kernels and header launch helpers accept a trailing optional bias pointer,
+after `preactivation`. Null means no bias. The public `dw_1d` and `dw_1d_causal`
+functions expose keyword-only `bias=None`; the tensor must have shape `[C]` and
+match input dtype/device. Packed FP16/BF16 and scalar C=3 paths are supported.
+
+The original zero-initialized dot product is unchanged. Bias is loaded once per
+thread/channel or channel pair and added in FP32 after the tap loop, before output
+conversion and activation. Saved preactivation includes bias. Selection is runtime,
+with a block-uniform pointer check; there are no separate biased slice families.
+
+Modules default to `bias=True`. Use `bias=False` for legacy bias-free state dicts.
+Under module autocast, parameters may remain FP32; bias is cast differentiably to
+the computation dtype, following the existing weight path.
+
+The bias work was measured on L40S/sm_89 with CUDA 13.2 against preserved original
+binaries. Sampled K=9 FP32 forward timings were effectively neutral, and small
+FP16/BF16 forward overhead was around 1-2%. A repeated K=127 packed W-axis sample
+showed about 2% FP16 and 3.3% BF16 no-bias overhead. Runtime selection is therefore
+not claimed to be free for every configuration; no major regression was observed
+in the targeted probes. These are local comparisons, not updated roofline tables.
+
 ## Optional kernel activation
 
 The forward kernels and header-only launch helpers accept a trailing compile-time
@@ -12,9 +35,9 @@ The forward kernels and header-only launch helpers accept a trailing compile-tim
 passes support all three choices in FP32, FP16, and BF16, including packed channels
 and the scalar C=3 path. Activation is fused into the output epilogue.
 
-Activated launches accept a final, optional `preactivation` pointer. For training,
+Activated launches accept an optional `preactivation` pointer before bias. For training,
 provide a separate caller-owned buffer with the output's layout, size, and dtype;
-forward stores the convolution result there before applying activation. Pass null
+forward stores the biased convolution result there before applying activation. Pass null
 for inference. `None` performs no activation or saved-state accesses.
 
 FP16/BF16 first round the FP32 convolution accumulator to the output dtype, then
@@ -79,10 +102,10 @@ Make. Regeneration replaces the generated source set, so restore the normal buil
 configuration before compiling workloads outside a narrow probe.
 
 Specialized router names insert `_relu` or `_silu` before `_mt`, for example
-`dispatch_smem_f32_relu_mt` and `dispatch_dX_h2_causal_silu_mt`. Their final argument
+`dispatch_smem_f32_relu_mt` and `dispatch_dX_h2_causal_silu_mt`. Their saved-state argument
 is `preactivation`: mutable and optional in forward, const and required in backward.
 Activated backward routers reject null saved state before launching kernels. The
-no-activation slice sources are unchanged. The ordinary `_mt` routers now accept
+no-activation kernels keep the same math. The ordinary `_mt` routers now accept
 defaulted runtime `Dw1dActivation` and saved-state arguments, and select the
 specialized routes before the K/stride walk. Disabled modes are rejected there.
 `DW1D_ACTIVATIONS_RELU` / `DW1D_ACTIVATIONS_SILU` in the generated configuration
@@ -99,8 +122,31 @@ Set `DW1D_TEST_CUDA_ARCH` for a GPU other than `sm_89`. These probes check all
 activation modes, saved-state and inference forward, and both gradients without
 building or replacing the PyTorch extension.
 
-The standalone probe pins K, C, stride, tile size, and kernel family rather than
-compiling the complete dispatch tree:
+The current standalone probe pins K, C, stride, tile size, dtype, activation, and
+kernel family rather than compiling the complete dispatch tree. Older standalone
+harnesses and the earlier activation-probe recipes below are historical.
+
+```sh
+nvcc -arch=sm_89 -O3 --use_fast_math -I. -DPROBE_K=4 -DPROBE_C=32 -DPROBE_S=3 -DPROBE_DBF=2 -DPROBE_ACTIVATION=2 tests/bias_probe.cu -o /tmp/dw_bias_probe
+/tmp/dw_bias_probe check 19 21 3 1 0 1 1
+```
+
+CLI: `check|bench|dump extent lines trailing iterations fixture save bias [dbias]`.
+`bias` is 0=absent, 1=nonzero, 2=zero. Fixtures are 0=random, 1=zero input,
+2=zero weights, 3=all-one upstream gradients. `PROBE_DTYPE=0/1/2` selects
+FP32/FP16/BF16. `PROBE_FAMILY=0/1/2/3` selects forward, single-line combined
+backward, coarsened combined backward, or split dX/dW. `PROBE_HELPERS=1` checks
+the pinned leaf helpers. The independent reference uses explicit asymmetric
+padding, quantized inputs, and the existing per-pass rounding contract. CUDA
+allocation/copy/launch/event errors are checked rather than inferred from output.
+
+`PROBE_SLAB=1` instead takes `check|bench|backbench H W planes bias_mask iterations`;
+mask bits select W/H bias independently. It compares slab execution with an
+explicit full-batch chain, including dX and both weight/bias gradients. Activation
+is final-only. Use isolated narrow generation for generated-router and API checks;
+the native probe does not require rebuilding the extension.
+
+Historical activation-only probe:
 
 ```sh
 nvcc -arch=sm_89 -O3 --use_fast_math -I. -DPROBE_ACTIVATED -DPROBE_DTYPE=0 -DPROBE_FAMILY=3 tests/activation_probe.cu -o /tmp/dw_activation_probe
@@ -162,7 +208,8 @@ the output cropped to `L`.
 FP32, FP16, and BF16 are supported with either parity in the compiled range, stride 1, and the existing
 C=3 or multiple-of-32 channel counts. Backward computes both input and weight gradients using
 separate causal dX/dW kernels. The 16-bit paths accumulate in FP32 and cast dW once after its
-FP32 reduction. There is no bias or packed-sequence boundary handling yet; separate batch rows
+FP32 reduction. Optional `bias=` uses the same epilogue and gradient reduction as
+ordinary convolution. There is no packed-sequence boundary handling; separate batch rows
 cannot mix, but concatenated documents in a single row can.
 Keep tokens in NLC order to avoid a layout copy; ordinary contiguous NCL input requires a real
 transpose copy.
@@ -170,7 +217,7 @@ transpose copy.
 For reproducible matched-shape timings, run `bench_causal.py` once per `--impl torch|causal|raw`
 and `--dtype float32|float16|bfloat16` in separate processes. The benchmark is bias-free;
 the BF16, bias-enabled `C=756` example in `play.ipynb` remains a different workload because
-this kernel does not support that channel count or bias yet.
+this kernel does not support that channel count.
 
 > **The tables below were recorded on an L4 (300 GB/s, 48 MB L2); the current box is an L40S
 > (864 GB/s, 96 MB L2).** Absolute GB/s and the "% of roofline" conclusions have not been
@@ -196,7 +243,11 @@ tree to a single point — that is what makes the single-TU harness compile in s
 
 Standalone forward, backward, transposed, and fused W->H passes support C=3 for fp32, fp16,
 and bf16 as a separate specialization alongside the existing C=32,64,... channel walk;
-`DW1D_C_STEP` remains 32. The fp16/bf16 standalone passes use scalar C=3 paths rather than
+`DW1D_C_MIN=32` and `DW1D_C_STEP=32` are the defaults. The regular walk is
+`C_MIN, C_MIN+C_STEP, ... <= C_MAX`; C=3 is always included separately, even if
+the regular minimum is raised. Minimum and step must be positive multiples of 32.
+Use `DW1D_C_MAX=3` for a C=3-only build. Package builds read `DW1D_C_MIN`, direct
+generation accepts `--c-min`, and Make accepts `C_MIN`. The fp16/bf16 standalone passes use scalar C=3 paths rather than
 interpreting adjacent channels as pairs. Backward accumulates dW in fp32 scratch before casting
 to the input dtype. Fused W->H reuses the standalone passes over slabs, including in 3D mode.
 The C=3, stride-2 forward specialization processes two folded lines per block; other strides

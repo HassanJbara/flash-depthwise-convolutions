@@ -23,8 +23,10 @@ only evaluates the positions that are kept. So it is free accuracy-wise, and it 
 to every downstream pass. Striding only the last axis (the original intuition) is both
 anisotropic and leaves the earlier passes doing full-resolution work.
 
-**Axis order is free.** Passes along different axes commute even when strided, so order is chosen
-purely for memory layout (contiguous axis first).
+**Bias-free axis order is free.** Linear passes along different axes commute even when
+strided, so order is chosen for memory layout (contiguous axis first). Independent
+per-axis biases make the composition affine and reordering need not preserve its
+output. Biased execution keeps the same W->H->Z order in fused and unfused modules.
 
 **Channel change stays in the pointwise, placed after the strided chain** (lowest resolution).
 Exception: for a large channel *reduction* (`C_out << C_in`), running the 1×1 first can win,
@@ -77,6 +79,12 @@ stride (a rank-1 decimation filter is weak). Fix: sum `R` separable branches,
 read (one load, R accumulators), making `R=2` nearly free.
 
 ### Agreed API decisions
+
+Bias support is now per individual convolution: functional calls default to
+`bias=None`, while `DepthwiseConv1d` and `SeparableDepthwiseConv` default to
+`bias=True`. Each axis owns its own parameter. Set `bias=False` to load an older
+bias-free module state dictionary strictly. Antialiasing modifies only weights,
+not bias; autocast casts both differentiably. Transposed bias remains deferred.
 
 | Decision | Choice |
 |---|---|
