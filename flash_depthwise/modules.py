@@ -6,7 +6,7 @@ from typing import Literal
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from .ops import _activation_code, dw_1d, dw_1d_fused
+from .ops import _activation_code, _dtype_op, dw_1d, dw_1d_fused
 
 
 def _autocast_input(x: torch.Tensor) -> torch.Tensor:
@@ -38,7 +38,7 @@ class DepthwiseConv1d(torch.nn.Module):
         self.antialias = int(antialias) if antialias else 0
         _activation_code(activation)
         self.activation: Literal["relu", "silu"] | None = activation
-        self.weight = torch.nn.Parameter(torch.empty(channels, 1, kernel_size))
+        self.weight = torch.nn.Parameter(torch.empty(kernel_size, channels).t().unsqueeze(1))
         if bias:
             self.bias = torch.nn.Parameter(torch.empty(channels))
         else:
@@ -91,7 +91,8 @@ class DepthwiseConv1d(torch.nn.Module):
     def _load_from_state_dict(self, state_dict, prefix, *args):
         key = prefix + "weight"
         if key in state_dict:
-            state_dict[key] = self._as_conv1d_weight(state_dict[key])
+            weight = self._as_conv1d_weight(state_dict[key])
+            state_dict[key] = weight.reshape(self.channels, self.kernel_size).t().contiguous().t().unsqueeze(1)
         super()._load_from_state_dict(state_dict, prefix, *args)
 
     def taps(self, dtype: torch.dtype) -> torch.Tensor:
@@ -108,6 +109,91 @@ class DepthwiseConv1d(torch.nn.Module):
             x, self.taps(x.dtype), self.axis, x.dim() == 5, self.stride, self.activation,
             bias=self.bias.to(x.dtype) if self.bias is not None else None,
         )
+
+
+class DepthwiseConvTranspose1d(DepthwiseConv1d):
+    """Transpose one spatial axis of an NHWC or NDHWC tensor.
+
+    The axis extent becomes (D - 1) * stride + 1 + output_padding. For odd
+    kernels this matches PyTorch with padding=kernel_size//2; even kernels
+    follow the asymmetric-padding adjoint convention of dw_1d_transposed.
+    Bias is added after the bias-free kernel's output rounding.
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        kernel_size: int,
+        axis: Literal[0, 1, 2] = 0,
+        stride: int = 1,
+        output_padding: int = 0,
+        bias: bool = True,
+    ):
+        if axis not in (0, 1, 2):
+            raise ValueError("axis must be 0, 1, or 2")
+        if stride not in (1, 2, 3, 4):
+            raise ValueError("stride must be 1, 2, 3, or 4")
+        if not 0 <= output_padding < stride:
+            raise ValueError("output_padding must be nonnegative and smaller than stride")
+        super().__init__(channels, kernel_size, axis=axis, stride=stride, bias=bias)
+        self.output_padding = output_padding
+
+    def forward(self, x):
+        if x.ndim not in (4, 5) or (self.axis == 2 and x.ndim != 5):
+            raise ValueError("Expected NHWC or NDHWC input with a valid spatial axis")
+        x = _autocast_input(x)
+        operation = _dtype_op(x, ("dw_1d_transposed", "dw_1d_transposed_half", "dw_1d_transposed_bf16"))
+        output = operation(x, self.taps(x.dtype), self.axis, x.ndim == 5,
+                           self.stride, self.output_padding)
+        if self.bias is not None:
+            output = output + self.bias.to(output.dtype)
+        return output
+
+
+class SeparableDepthwiseConvTranspose(torch.nn.Module):
+    """Depthwise 2D/3D transposed convolution factorized in W-H-D order.
+
+    Accepts NCHW/NCDHW tensors, preferably channels-last. Every spatial axis
+    is transposed with the same stride and output_padding. Only the final
+    axis has a bias, with no intermediate activation or normalization.
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        kernel_size: int,
+        stride: int = 1,
+        output_padding: int = 0,
+        checkpoint: bool = False,
+        spatial_dims: Literal[2, 3] = 3,
+        bias: bool = True,
+    ):
+        super().__init__()
+        if spatial_dims not in (2, 3):
+            raise ValueError("spatial_dims must be 2 or 3")
+        self.spatial_dims = spatial_dims
+        self.checkpoint = checkpoint
+        self.conv_w = DepthwiseConvTranspose1d(channels, kernel_size, 0, stride, output_padding, bias=False)
+        self.conv_h = DepthwiseConvTranspose1d(channels, kernel_size, 1, stride, output_padding,
+                                               bias=bias if spatial_dims == 2 else False)
+        self.conv_d = (DepthwiseConvTranspose1d(channels, kernel_size, 2, stride, output_padding, bias=bias)
+                       if spatial_dims == 3 else None)
+
+    def _convolve(self, x):
+        x = self.conv_h(self.conv_w(x))
+        if self.conv_d is not None:
+            x = self.conv_d(x)
+        return x
+
+    def forward(self, x):
+        if x.ndim != self.spatial_dims + 2:
+            raise ValueError(f"Expected {self.spatial_dims + 2}D input, got {x.ndim}D")
+        x = _autocast_input(x.movedim(1, -1).contiguous())
+        if self.checkpoint:
+            x = checkpoint(self._convolve, x, use_reentrant=False, preserve_rng_state=False)
+        else:
+            x = self._convolve(x)
+        return x.movedim(-1, 1)
 
 
 class SeparableDepthwiseConv(torch.nn.Module):

@@ -14,7 +14,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from flash_depthwise.modules import DepthwiseConv1d, SeparableDepthwiseConv
+from flash_depthwise.modules import (
+    DepthwiseConv1d,
+    DepthwiseConvTranspose1d,
+    SeparableDepthwiseConv,
+    SeparableDepthwiseConvTranspose,
+)
 from flash_depthwise.ops import (
     dw_1d,
     dw_1d_bf16,
@@ -32,6 +37,55 @@ if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
 DEV = "cuda"
+
+
+@pytest.mark.parametrize("channels", [32, 64, 160, 256])
+@pytest.mark.parametrize("kernel_size", [7, 11, 21, 31])
+def test_module_packed_weight_storage(channels, kernel_size):
+    module = DepthwiseConv1d(channels, kernel_size)
+    assert module.weight.shape == (channels, 1, kernel_size)
+    assert module.taps(torch.float32).is_contiguous()
+    assert module.taps(torch.float32).data_ptr() == module.weight.data_ptr()
+    weight = torch.randn(channels, 1, kernel_size)
+    bias = torch.randn(channels)
+    for assign in (False, True):
+        module.load_state_dict({"weight": weight, "bias": bias}, assign=assign)
+        torch.testing.assert_close(module.weight, weight)
+        assert module.taps(torch.float32).is_contiguous()
+        assert module.taps(torch.float32).data_ptr() == module.weight.data_ptr()
+    for dtype in (torch.float16, torch.float32):
+        module.to(dtype=dtype)
+        assert module.taps(dtype).is_contiguous()
+        assert module.taps(dtype).data_ptr() == module.weight.data_ptr()
+    optimizer = torch.optim.AdamW(module.parameters(), lr=0.01)
+    module.taps(torch.float32).square().sum().backward()
+    torch.testing.assert_close(module.weight.grad, 2 * module.weight)
+    optimizer.step()
+    assert module.taps(torch.float32).is_contiguous()
+    restored = DepthwiseConv1d(channels, kernel_size)
+    restored.load_state_dict(module.state_dict())
+    torch.testing.assert_close(restored.weight, module.weight)
+    assert restored.taps(torch.float32).is_contiguous()
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_module_packed_cuda_backward(axis):
+    module = DepthwiseConv1d(64, 11, axis=axis).to(device=DEV, dtype=torch.float16)
+    input_tensor = torch.randn(1, 64, 64, 64, device=DEV, dtype=torch.float16, requires_grad=True)
+    reference_input = input_tensor.detach().clone().requires_grad_()
+    reference_weight = module.weight.detach().clone().requires_grad_()
+    reference_bias = module.bias.detach().clone().requires_grad_()
+    output = module(input_tensor)
+    expected = ref_dw1d(reference_input, reference_weight.reshape(64, 11).t(), axis, 1,
+                        bias=reference_bias)
+    torch.testing.assert_close(output, expected, atol=0.01, rtol=0.01)
+    upstream = torch.randn_like(output)
+    output.backward(upstream)
+    expected.backward(upstream)
+    for actual, reference in ((input_tensor, reference_input), (module.weight, reference_weight),
+                              (module.bias, reference_bias)):
+        torch.testing.assert_close(actual.grad, reference.grad, atol=0.03, rtol=0.01)
+    assert module.taps(torch.float16).is_contiguous()
 
 
 def ref_dw1d(x_nhwc, w_kc, axis, stride, bias=None):
@@ -92,6 +146,93 @@ def ref_dw1d_transposed(x_nhwc, w_kc, axis, stride, output_padding=0):
     crop = [slice(None)] * out.ndim
     crop[working_dim] = slice(left, out.shape[working_dim] - right)
     return out[tuple(crop)].movedim(1, -1).contiguous()
+
+
+def test_transposed_module_configuration():
+    for kwargs in ({"stride": 0}, {"stride": 5}, {"stride": 2, "output_padding": 2},
+                   {"output_padding": -1}, {"axis": 3}):
+        with pytest.raises(ValueError):
+            DepthwiseConvTranspose1d(32, 5, **kwargs)
+    with pytest.raises(ValueError):
+        SeparableDepthwiseConvTranspose(32, 5, spatial_dims=1)
+    module = DepthwiseConvTranspose1d(32, 5)
+    assert module.taps(torch.float32).is_contiguous()
+    assert module.taps(torch.float32).data_ptr() == module.weight.data_ptr()
+    state = {"weight": torch.randn(32, 1, 1, 1, 5), "bias": torch.randn(32)}
+    module.load_state_dict(state)
+    assert module.taps(torch.float32).is_contiguous()
+    torch.testing.assert_close(module.weight, state["weight"].reshape(32, 1, 5))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=["f32", "fp16", "bf16"])
+@pytest.mark.parametrize("kernel_size", [5, 6])
+@pytest.mark.parametrize("spatial_dims,axis", [(2, 0), (2, 1), (3, 0), (3, 1), (3, 2)])
+@pytest.mark.parametrize("stride,output_padding", [(1, 0), (2, 0), (2, 1)])
+@pytest.mark.parametrize("bias", [False, True])
+def test_transposed_module_single(dtype, kernel_size, spatial_dims, axis, stride, output_padding, bias):
+    torch.manual_seed(47)
+    module = DepthwiseConvTranspose1d(32, kernel_size, axis, stride, output_padding, bias=bias).to(device=DEV, dtype=dtype)
+    spatial = (3, 5) if spatial_dims == 2 else (3, 4, 5)
+    inputs = torch.randn(1, *spatial, 32, device=DEV, dtype=dtype, requires_grad=True)
+    reference_input = inputs.detach().clone().requires_grad_()
+    reference_weight = module.weight.detach().clone().requires_grad_()
+    reference_bias = module.bias.detach().clone().requires_grad_() if bias else None
+    expected = ref_dw1d_transposed(reference_input, reference_weight.reshape(32, kernel_size).t(), axis, stride, output_padding)
+    if reference_bias is not None:
+        expected = expected + reference_bias
+    actual = module(inputs)
+    tolerance = 0.05 if dtype == torch.bfloat16 else 0.01 if dtype == torch.float16 else 1e-4
+    torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
+    gradient = torch.randn_like(actual) * 0.01
+    actual.backward(gradient)
+    expected.backward(gradient)
+    pairs = [(inputs, reference_input), (module.weight, reference_weight)]
+    if bias:
+        pairs.append((module.bias, reference_bias))
+    for left, right in pairs:
+        torch.testing.assert_close(left.grad, right.grad, atol=tolerance, rtol=tolerance)
+
+
+@pytest.mark.parametrize("spatial_dims", [2, 3])
+@pytest.mark.parametrize("output_padding", [0, 1])
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("use_checkpoint", [False, True])
+def test_transposed_module_separable_fp16(spatial_dims, output_padding, bias, use_checkpoint):
+    torch.manual_seed(53)
+    module = SeparableDepthwiseConvTranspose(32, 5, stride=2, output_padding=output_padding,
+                                             checkpoint=use_checkpoint, spatial_dims=spatial_dims, bias=bias).cuda()
+    assert module.conv_w.bias is None
+    assert (module.conv_h.bias is not None) == (bias and spatial_dims == 2)
+    spatial = (3, 5) if spatial_dims == 2 else (3, 4, 5)
+    memory_format = torch.channels_last if spatial_dims == 2 else torch.channels_last_3d
+    inputs = torch.randn(1, 32, *spatial, device=DEV).contiguous(memory_format=memory_format).requires_grad_()
+    reference_input = inputs.detach().clone().requires_grad_()
+    layers = [module.conv_w, module.conv_h] + ([module.conv_d] if spatial_dims == 3 else [])
+    weights = [layer.weight.detach().clone().requires_grad_() for layer in layers]
+    final_bias = layers[-1].bias.detach().clone().requires_grad_() if bias else None
+    with torch.autocast("cuda", dtype=torch.float16):
+        actual = module(inputs)
+        expected = reference_input.movedim(1, -1).contiguous().to(torch.float16)
+        for axis, weight in enumerate(weights):
+            expected = ref_dw1d_transposed(expected, weight.reshape(32, 5).t().to(torch.float16), axis, 2, output_padding)
+        if final_bias is not None:
+            expected = expected + final_bias.to(torch.float16)
+        expected = expected.movedim(-1, 1)
+    assert actual.shape == (1, 32, *[(size - 1) * 2 + 1 + output_padding for size in spatial])
+    assert actual.is_contiguous(memory_format=memory_format)
+    torch.testing.assert_close(actual, expected, atol=0.01, rtol=0.01)
+    gradient = torch.randn_like(actual) * 0.01
+    actual.backward(gradient)
+    expected.backward(gradient)
+    for left, right in [(inputs, reference_input), *zip([layer.weight for layer in layers], weights)]:
+        torch.testing.assert_close(left.grad, right.grad, atol=0.01, rtol=0.02)
+    if bias:
+        torch.testing.assert_close(layers[-1].bias.grad, final_bias.grad, atol=0.01, rtol=0.02)
+    restored = SeparableDepthwiseConvTranspose(32, 5, stride=2, output_padding=output_padding,
+                                               spatial_dims=spatial_dims, bias=bias).cuda()
+    restored.load_state_dict(module.state_dict())
+    with torch.autocast("cuda", dtype=torch.float16):
+        torch.testing.assert_close(restored(inputs.detach()), actual.detach(), atol=0, rtol=0)
 
 
 def rand_nhwc(n, h, w, c, dtype=torch.float32):
