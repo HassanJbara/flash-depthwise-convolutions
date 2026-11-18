@@ -235,6 +235,42 @@ def test_transposed_module_separable_fp16(spatial_dims, output_padding, bias, us
         torch.testing.assert_close(restored(inputs.detach()), actual.detach(), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16], ids=["f32", "fp16"])
+@pytest.mark.parametrize("kernel_size", [5, 6])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("output_padding", [0, 1])
+def test_transposed_module_antialias(dtype, kernel_size, axis, output_padding):
+    torch.manual_seed(59)
+    module = DepthwiseConvTranspose1d(32, kernel_size, axis, 2, output_padding, antialias=3).to(device=DEV, dtype=dtype)
+    inputs = torch.randn(1, 3, 4, 5, 32, device=DEV, dtype=dtype, requires_grad=True)
+    reference_input = inputs.detach().clone().requires_grad_()
+    reference_weight = module.weight.detach().clone().requires_grad_()
+    blurred = blur_weight_reference(reference_weight.reshape(32, kernel_size).t(), 3)
+    expected = ref_dw1d_transposed(reference_input, blurred, axis, 2, output_padding) + module.bias.detach()
+    actual = module(inputs)
+    tolerance = 0.01 if dtype == torch.float16 else 1e-4
+    torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
+    gradient = torch.randn_like(actual) * 0.01
+    actual.backward(gradient)
+    expected.backward(gradient)
+    for left, right in [(inputs, reference_input), (module.weight, reference_weight)]:
+        torch.testing.assert_close(left.grad, right.grad, atol=tolerance, rtol=tolerance)
+
+
+def test_transposed_antialias_phase_balance():
+    # A constant input must upsample to a constant interior for any learned taps.
+    torch.manual_seed(61)
+    module = SeparableDepthwiseConvTranspose(32, 5, stride=2, antialias=3, bias=False).to(DEV)
+    plain = SeparableDepthwiseConvTranspose(32, 5, stride=2, bias=False).to(DEV)
+    inputs = torch.ones(1, 32, 8, 8, 8, device=DEV).contiguous(memory_format=torch.channels_last_3d)
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+        interior = module(inputs)[:, :, 3:-3, 3:-3, 3:-3].float()
+        plain_interior = plain(inputs)[:, :, 3:-3, 3:-3, 3:-3].float()
+    spread = interior.amax(dim=(2, 3, 4)) - interior.amin(dim=(2, 3, 4))
+    assert spread.abs().max() < 5e-3 * interior.abs().max()
+    assert (plain_interior.amax(dim=(2, 3, 4)) - plain_interior.amin(dim=(2, 3, 4))).min() > 1e-3
+
+
 def rand_nhwc(n, h, w, c, dtype=torch.float32):
     return torch.randn(n, h, w, c, device=DEV, dtype=dtype)
 

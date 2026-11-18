@@ -118,6 +118,9 @@ class DepthwiseConvTranspose1d(DepthwiseConv1d):
     kernels this matches PyTorch with padding=kernel_size//2; even kernels
     follow the asymmetric-padding adjoint convention of dw_1d_transposed.
     Bias is added after the bias-free kernel's output rounding.
+    `antialias` convolves the learned taps with a normalized binomial blur
+    (anti-imaging); for stride 2 and antialias=3 every output phase has equal
+    gain, so zero insertion cannot produce checkerboard artifacts.
     """
 
     def __init__(
@@ -128,6 +131,7 @@ class DepthwiseConvTranspose1d(DepthwiseConv1d):
         stride: int = 1,
         output_padding: int = 0,
         bias: bool = True,
+        antialias: int = 0,
     ):
         if axis not in (0, 1, 2):
             raise ValueError("axis must be 0, 1, or 2")
@@ -135,7 +139,7 @@ class DepthwiseConvTranspose1d(DepthwiseConv1d):
             raise ValueError("stride must be 1, 2, 3, or 4")
         if not 0 <= output_padding < stride:
             raise ValueError("output_padding must be nonnegative and smaller than stride")
-        super().__init__(channels, kernel_size, axis=axis, stride=stride, bias=bias)
+        super().__init__(channels, kernel_size, axis=axis, stride=stride, antialias=antialias, bias=bias)
         self.output_padding = output_padding
 
     def forward(self, x):
@@ -156,6 +160,7 @@ class SeparableDepthwiseConvTranspose(torch.nn.Module):
     Accepts NCHW/NCDHW tensors, preferably channels-last. Every spatial axis
     is transposed with the same stride and output_padding. Only the final
     axis has a bias, with no intermediate activation or normalization.
+    `antialias` applies the binomial anti-imaging blur on every axis.
     """
 
     def __init__(
@@ -167,16 +172,19 @@ class SeparableDepthwiseConvTranspose(torch.nn.Module):
         checkpoint: bool = False,
         spatial_dims: Literal[2, 3] = 3,
         bias: bool = True,
+        antialias: int = 0,
     ):
         super().__init__()
         if spatial_dims not in (2, 3):
             raise ValueError("spatial_dims must be 2 or 3")
         self.spatial_dims = spatial_dims
         self.checkpoint = checkpoint
-        self.conv_w = DepthwiseConvTranspose1d(channels, kernel_size, 0, stride, output_padding, bias=False)
+        self.conv_w = DepthwiseConvTranspose1d(channels, kernel_size, 0, stride, output_padding, bias=False,
+                                               antialias=antialias)
         self.conv_h = DepthwiseConvTranspose1d(channels, kernel_size, 1, stride, output_padding,
-                                               bias=bias if spatial_dims == 2 else False)
-        self.conv_d = (DepthwiseConvTranspose1d(channels, kernel_size, 2, stride, output_padding, bias=bias)
+                                               bias=bias if spatial_dims == 2 else False, antialias=antialias)
+        self.conv_d = (DepthwiseConvTranspose1d(channels, kernel_size, 2, stride, output_padding, bias=bias,
+                                                antialias=antialias)
                        if spatial_dims == 3 else None)
 
     def _convolve(self, x):
