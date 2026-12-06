@@ -24,6 +24,10 @@ python benchmarks/protocol_bench.py --out $OUT           # all sweeps; --sweep /
 python benchmarks/report.py --results $OUT
 ```
 
-If `sb_sweep.py` shows a better slab size than the built-in heuristic, set `DW1D_FUSED_SB` for the protocol run.
+The fused slab size is chosen automatically from the device's L2 size and HBM bandwidth:
+- HBM > 1 TB/s (e.g. A100): SB=32, the whole-batch slab.
+- Otherwise: the largest power of two whose W-pass intermediate fits in L2/6.
+
+If `sb_sweep.py` shows a better slab size, set `DW1D_FUSED_SB` for the protocol run.
 
 The 3D FP32 sweep with dense `nn.Conv3d` needs the most memory. On 24 GB GPUs, run it separately (`--sweep 3d_fp32`) if it runs out.
