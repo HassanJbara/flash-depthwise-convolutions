@@ -5,13 +5,37 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <cstdlib>
 #include <tuple>
 #include <vector>
+
+#include <c10/cuda/CUDACachingAllocator.h>
+
+// Route the fused slab scratch through PyTorch's caching allocator (see dw_1d_fused.cuh).
+template <class T>
+static inline void dw1d_scratch_alloc(T **p, size_t bytes, cudaStream_t stream)
+{
+    *p = static_cast<T *>(c10::cuda::CUDACachingAllocator::raw_alloc_with_stream(bytes, stream));
+}
+#define DW1D_SCRATCH_ALLOC(pp, bytes, stream) dw1d_scratch_alloc((pp), (bytes), (stream))
+#define DW1D_SCRATCH_FREE(p, stream) c10::cuda::CUDACachingAllocator::raw_delete((p))
 
 #include "../kernels/common.cuh"
 #include "../kernels/bwd/dw_1d_f32_back.cuh"
 #include "../kernels/bwd/dw_1d_half_back.cuh"
 #include "../kernels/dw_1d_fused.cuh"
+
+// Optional slab-size override for the fused W->H path (tuning/benchmarking): DW1D_FUSED_SB=<n>.
+// Read once; <=0 or unset keeps the built-in heuristic.
+static int dw1d_fused_sb_override()
+{
+    static const int sb = []
+    {
+        const char *v = std::getenv("DW1D_FUSED_SB");
+        return v ? std::atoi(v) : 0;
+    }();
+    return sb;
+}
 
 // 16-bit element type E (half / __nv_bfloat16) -> torch dtype + c10 storage type.
 template <typename E>
@@ -427,7 +451,7 @@ Dw1dForwardResult dw_1d_fused_cuda(
     // counterexamples are ~3.5% cells: fwd K9/d64 prefers 8, back K127/d32 prefers 16).
     const int dmax = sp[rank - 1] > sp[rank - 2] ? sp[rank - 1] : sp[rank - 2];
     (void)dmax;
-    const int SBsel = 32;
+    const int SBsel = dw1d_fused_sb_override() > 0 ? dw1d_fused_sb_override() : 32;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
@@ -515,7 +539,7 @@ Dw1dFusedBackwardResult dw_1d_fused_back_cuda(
     // Slab size (see the forward twin's comment): SB=32 everywhere, re-measured on A100.
     const int dmax = sp[rank - 1] > sp[rank - 2] ? sp[rank - 1] : sp[rank - 2];
     (void)dmax;
-    const int SB = 32;
+    const int SB = dw1d_fused_sb_override() > 0 ? dw1d_fused_sb_override() : 32;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
@@ -887,9 +911,11 @@ Dw1dForwardResult dw_1d_fused_h2_cuda(
     E *out_ptr = dw1d_mptr<E>(out);
 
     const int dmax = sp[rank - 1] > sp[rank - 2] ? sp[rank - 1] : sp[rank - 2];
-    const int SBsel = (dmax <= 32) ? 32 : (dmax <= 64) ? 16
-                                      : (dmax <= 128)  ? 4
-                                                       : 2;
+    const int SBsel = dw1d_fused_sb_override() > 0 ? dw1d_fused_sb_override()
+                      : (dmax <= 32)                ? 32
+                      : (dmax <= 64)                ? 16
+                      : (dmax <= 128)               ? 4
+                                                    : 2;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
@@ -974,9 +1000,11 @@ Dw1dFusedBackwardResult dw_1d_fused_back_h2_cuda(
     STD_TORCH_CHECK(grad_contig.size(rank - 1) == Hout, "Expected grad's H extent to be ", Hout, " (H=", sp[rank - 2], ", stride_h=", stride_h, "), but got ", grad_contig.size(rank - 1));
 
     const int dmax = sp[rank - 1] > sp[rank - 2] ? sp[rank - 1] : sp[rank - 2];
-    const int SB = (dmax <= 32) ? 32 : (dmax <= 64) ? 16
-                                   : (dmax <= 128)  ? 4
-                                                    : 2;
+    const int SB = dw1d_fused_sb_override() > 0 ? dw1d_fused_sb_override()
+                   : (dmax <= 32)                ? 32
+                   : (dmax <= 64)                ? 16
+                   : (dmax <= 128)               ? 4
+                                                 : 2;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 

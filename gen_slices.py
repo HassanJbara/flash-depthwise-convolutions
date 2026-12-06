@@ -40,8 +40,12 @@ class BuildConfig:
     k_buckets: list[tuple[int, int, int]] = field(default_factory=list)
     k_bucket_size: int = 8
     c_min: int = 32
+    k_values: list[int] | None = None  # sparse K list; overrides k_min/k_max
 
     def __post_init__(self):
+        if self.k_values:
+            self.k_values = sorted(set(self.k_values))
+            self.k_min, self.k_max = self.k_values[0], self.k_values[-1]
         if self.k_min < 2 or self.k_max < self.k_min:
             raise ValueError(
                 "K range must start at 2 or greater and have k_max >= k_min"
@@ -57,7 +61,10 @@ class BuildConfig:
         if self.c_max != 3 and self.c_max < self.c_min:
             raise ValueError("c_max must be greater than or equal to c_min")
         if not self.k_buckets:
-            self.generate_k_buckets()
+            if self.k_values:
+                self.k_buckets = [(i, k, k) for i, k in enumerate(self.k_values)]
+            else:
+                self.generate_k_buckets()
 
     def generate_k_buckets(self, increment: int | None = None):
         """Split the inclusive integer K range into bounded chunks."""
@@ -293,6 +300,11 @@ def _filter_dtypes(families: list[Family], dtypes: list[str]) -> list[Family]:
 
 
 _DTYPE_ALIASES = {"half": "fp16", "float32": "f32", "float": "f32"}
+
+
+def _parse_k_values(raw: str) -> list[int] | None:
+    values = [int(k) for k in raw.replace(",", " ").split()]
+    return values or None
 
 
 def _parse_causal(raw: str) -> bool:
@@ -564,12 +576,16 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
             branch = "if" if i == 0 else "else if"
             lines.append(f"    {branch} (s == {s})\n")
             lines.append("    {\n")
-            for j, (bucket, _, khi) in enumerate(config.k_buckets):
+            for j, (bucket, klo, khi) in enumerate(config.k_buckets):
                 kbranch = "if" if j == 0 else "else if"
                 fn = slice_fn_name(fam, s, bucket)
                 lines.append(
-                    f"        {kbranch} (k <= {khi})\n            {fn}(c, e, k, {param_name_list(fam)}, stream{state_arg(fam)}{bias_arg(fam)});\n"
+                    f"        {kbranch} (k >= {klo} && k <= {khi})\n            {fn}(c, e, k, {param_name_list(fam)}, stream{state_arg(fam)}{bias_arg(fam)});\n"
                 )
+            lines.append(
+                "        else\n"
+                '            throw std::invalid_argument("kernel size not included in this build");\n'
+            )
             lines.append("    }\n")
         lines.append(
             ("    else\n        " if strides else "    ")
@@ -597,6 +613,15 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=128,
         help="Maximum K",
+    )
+    parser.add_argument(
+        "--k-values",
+        "--k_values",
+        dest="k_values",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Sparse list of K values, one per bucket; overrides --k-min/--k-max (default DW1D_K_VALUES env)",
     )
     parser.add_argument(
         "--k-bucket-size",
@@ -671,6 +696,7 @@ def main(
     activations: list[str] | None = None,
     causal: bool = True,
     c_min: int = 32,
+    k_values: list[int] | None = None,
 ) -> None:
     if s_values is None:
         s_values = [1, 2, 3, 4]
@@ -686,7 +712,9 @@ def main(
         c_min=c_min,
         s_values=s_values,
         k_bucket_size=k_bucket_size,
+        k_values=k_values,
     )
+    k_min, k_max = config.k_min, config.k_max
     gen_config_header(config, dtypes, activations=activations, causal=causal)
     families = _filter_dtypes(FAMILIES, dtypes)
     if not causal:
@@ -712,7 +740,7 @@ def main(
     gen_router_header(back_h2, "dw_1d_back_slices_h2.gen.cuh", config)
     print(
         f"generated dw_1d_config.gen.cuh + {len(written)} slice files + 3 router headers "
-        f"(k_min={k_min}, k_max={k_max}, c_min={c_min}, c_step={c_step}, c_max={c_max}, "
+        f"(k_min={k_min}, k_max={k_max}, k_values={config.k_values}, c_min={c_min}, c_step={c_step}, c_max={c_max}, "
         f"s_values={s_values}, k_bucket_size={k_bucket_size}, dtypes={dtypes}, activations={activations}, causal={causal})"
     )
 
@@ -733,6 +761,9 @@ if __name__ == "__main__":
     activations = args.activations
     if activations is None:
         activations = _parse_activations(_os.environ.get("DW1D_ACTIVATIONS", "none"))
+    k_values = args.k_values
+    if k_values is None:
+        k_values = _parse_k_values(_os.environ.get("DW1D_K_VALUES", ""))
     causal = args.causal
     if causal is None:
         causal = _parse_causal(_os.environ.get("DW1D_CAUSAL", "1"))
@@ -747,4 +778,5 @@ if __name__ == "__main__":
         dtypes=dtypes,
         activations=activations,
         causal=causal,
+        k_values=k_values,
     )

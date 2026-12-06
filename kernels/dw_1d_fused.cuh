@@ -28,6 +28,15 @@
 // accumulation drops small terms at large K) and are down-converted to fp16 once at the end.
 
 #include "common.cuh" // unified both-axis kernel dw1d_f32 + Dw1dAxis + dispatch_smem_f32_cd + h2 pipe router
+
+// Stream-ordered scratch allocator for the slab intermediates (mid/dmid, dW staging). Defaults to
+// cudaMallocAsync; the PyTorch extension overrides it with the caching allocator, because the default
+// async pool (release threshold 0) unmaps its memory at every sync, which made each fused call
+// re-map up to SB planes of scratch (~1.5 ms for a 512 MB slab on A100).
+#ifndef DW1D_SCRATCH_ALLOC
+#define DW1D_SCRATCH_ALLOC(pp, bytes, stream) cudaMallocAsync((pp), (bytes), (stream))
+#define DW1D_SCRATCH_FREE(p, stream) cudaFreeAsync((p), (stream))
+#endif
 #include "bwd/dw_1d_f32_back.cuh"
 #include "bwd/dw_1d_half_back.cuh"
 
@@ -829,7 +838,7 @@ static void dispatch_fused_back_f32_cwalk(int c, int k, const float *x, const fl
 
 // ---- fused separable W->H, slab-blocked with an L2-resident intermediate ----------------------
 // out = conv_H(conv_W(x, w_w, s_w), w_h, s_h) over the whole NHWC batch. The SB-image scratch is
-// allocated internally on `stream` (cudaMallocAsync) so the caller supplies nothing beyond the
+// allocated internally on `stream` (DW1D_SCRATCH_ALLOC) so the caller supplies nothing beyond the
 // input, the two tap sets, and the output. SB (default 2) sizes the L2-resident working set:
 // SB*midPlane bytes must fit L2 (48 MB on L4) for the fusion to pay off; too large spills L2 and
 // degrades to a plain whole-batch two-pass.
@@ -849,14 +858,14 @@ static inline void dw1d_fused_slab(int c, const int *spatial, int rank, int sw, 
     const int spMid[2] = {p.H, p.Wout};
 
     E *mid = nullptr; // reused SB-plane intermediate (stays L2-resident)
-    cudaMallocAsync(&mid, (size_t)SB * p.mid * sizeof(E), stream);
+    DW1D_SCRATCH_ALLOC(&mid, (size_t)SB * p.mid * sizeof(E), stream);
     for (long long s = 0; s < p.Neff; s += SB)
     {
         const int nb = (int)((p.Neff - s < SB) ? (p.Neff - s) : SB); // last slab may be short
         pass(spIn, Dw1dAxis::W, sw, nb, x + (size_t)s * p.in, w_w, mid);
         pass(spMid, Dw1dAxis::H, sh, nb, (const E *)mid, w_h, out + (size_t)s * p.out);
     }
-    cudaFreeAsync(mid, stream);
+    DW1D_SCRATCH_FREE(mid, stream);
 }
 
 template <int SB, Dw1dActivation Activation, class E, class PassFn>
@@ -892,8 +901,8 @@ static inline void dw1d_fused_back_slab_activated(int c, const int *spatial, int
     const int spIn[2] = {p.H, p.W};
     const int spMid[2] = {p.H, p.Wout};
     E *mid = nullptr, *dmid = nullptr;
-    cudaMallocAsync(&mid, (size_t)SB * p.mid * sizeof(E), stream);
-    cudaMallocAsync(&dmid, (size_t)SB * p.mid * sizeof(E), stream);
+    DW1D_SCRATCH_ALLOC(&mid, (size_t)SB * p.mid * sizeof(E), stream);
+    DW1D_SCRATCH_ALLOC(&dmid, (size_t)SB * p.mid * sizeof(E), stream);
     cudaMemsetAsync(dw_w, 0, (size_t)k * c * sizeof(float), stream);
     cudaMemsetAsync(dw_h, 0, (size_t)k * c * sizeof(float), stream);
     for (long long slab = 0; slab < p.Neff; slab += SB)
@@ -910,8 +919,8 @@ static inline void dw1d_fused_back_slab_activated(int c, const int *spatial, int
              dx + (size_t)slab * p.in, dw_w, static_cast<const E *>(nullptr),
              Dw1dActivationTag<Dw1dActivation::None>{});
     }
-    cudaFreeAsync(mid, stream);
-    cudaFreeAsync(dmid, stream);
+    DW1D_SCRATCH_FREE(mid, stream);
+    DW1D_SCRATCH_FREE(dmid, stream);
 }
 
 // Deployed f32 entry: drives the slab loop through the slice routers. `spatial`/`rank` carry the
@@ -935,10 +944,16 @@ static inline void dispatch_fused_wh(int c, const int *spatial, int rank, int k,
     };
     if (SBsel >= 32)
         dw1d_fused_slab<32>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
+    else if (SBsel >= 16)
+        dw1d_fused_slab<16>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
     else if (SBsel >= 8)
         dw1d_fused_slab<8>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
-    else
+    else if (SBsel >= 4)
+        dw1d_fused_slab<4>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
+    else if (SBsel >= 2)
         dw1d_fused_slab<2>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
+    else
+        dw1d_fused_slab<1>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
 }
 #endif // DW1D_DTYPES_F32
 
@@ -977,8 +992,8 @@ static inline void dispatch_fused_wh_back(int c, const int *spatial, int rank, i
     const int spIn[2] = {p.H, p.W};
     const int spMid[2] = {p.H, p.Wout};
     float *mid = nullptr, *dmid = nullptr;
-    cudaMallocAsync(&mid, (size_t)SB * p.mid * sizeof(float), stream);
-    cudaMallocAsync(&dmid, (size_t)SB * p.mid * sizeof(float), stream);
+    DW1D_SCRATCH_ALLOC(&mid, (size_t)SB * p.mid * sizeof(float), stream);
+    DW1D_SCRATCH_ALLOC(&dmid, (size_t)SB * p.mid * sizeof(float), stream);
     cudaMemsetAsync(dw_w, 0, (size_t)k * c * sizeof(float), stream);
     cudaMemsetAsync(dw_h, 0, (size_t)k * c * sizeof(float), stream);
     if (dbias_w)
@@ -998,8 +1013,8 @@ static inline void dispatch_fused_wh_back(int c, const int *spatial, int rank, i
         dispatch_back_f32(c, spIn, 2, k, xs, w_w, dxs, dw_w, dmid, nb, stream, Dw1dAxis::W, false, sw,
                           Dw1dActivation::None, nullptr, dbias_w);
     }
-    cudaFreeAsync(mid, stream);
-    cudaFreeAsync(dmid, stream);
+    DW1D_SCRATCH_FREE(mid, stream);
+    DW1D_SCRATCH_FREE(dmid, stream);
 }
 #endif // DW1D_DTYPES_F32
 
@@ -1016,14 +1031,14 @@ static inline void dispatch_fused_wh_back_h2(int c, const int *spatial, int rank
     const int spIn[2] = {p.H, p.W};
     const int spMid[2] = {p.H, p.Wout};
     E *mid = nullptr, *dmid = nullptr;
-    cudaMallocAsync(&mid, (size_t)SB * p.mid * sizeof(E), stream);
-    cudaMallocAsync(&dmid, (size_t)SB * p.mid * sizeof(E), stream);
+    DW1D_SCRATCH_ALLOC(&mid, (size_t)SB * p.mid * sizeof(E), stream);
+    DW1D_SCRATCH_ALLOC(&dmid, (size_t)SB * p.mid * sizeof(E), stream);
     float *dWf_w = nullptr, *dWf_h = nullptr;
     const size_t weightCount = (size_t)k * c;
     const size_t count_w = weightCount + (dbias_w ? c : 0);
     const size_t count_h = weightCount + (dbias_h ? c : 0);
-    cudaMallocAsync(&dWf_w, count_w * sizeof(float), stream);
-    cudaMallocAsync(&dWf_h, count_h * sizeof(float), stream);
+    DW1D_SCRATCH_ALLOC(&dWf_w, count_w * sizeof(float), stream);
+    DW1D_SCRATCH_ALLOC(&dWf_h, count_h * sizeof(float), stream);
     cudaMemsetAsync(dWf_w, 0, count_w * sizeof(float), stream);
     cudaMemsetAsync(dWf_h, 0, count_h * sizeof(float), stream);
     for (long long s = 0; s < p.Neff; s += SB)
@@ -1050,10 +1065,10 @@ static inline void dispatch_fused_wh_back_h2(int c, const int *spatial, int rank
         dw1d_cast_gradients<<<(count_h + nthr - 1) / nthr, nthr, 0, stream>>>(dWf_h, dw_h, n, dbias_h, c);
     else
         dw1d_cast_f32_to<<<nblk, nthr, 0, stream>>>(dWf_h, dw_h, n);
-    cudaFreeAsync(mid, stream);
-    cudaFreeAsync(dmid, stream);
-    cudaFreeAsync(dWf_w, stream);
-    cudaFreeAsync(dWf_h, stream);
+    DW1D_SCRATCH_FREE(mid, stream);
+    DW1D_SCRATCH_FREE(dmid, stream);
+    DW1D_SCRATCH_FREE(dWf_w, stream);
+    DW1D_SCRATCH_FREE(dWf_h, stream);
 }
 
 // ---- fused separable W->H, half2 (fp16) forward -----------------------------------------------
@@ -1086,10 +1101,14 @@ static inline void dispatch_fused_wh_h2(int c, const int *spatial, int rank, int
         dw1d_fused_slab<32>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
     else if (SBsel >= 16)
         dw1d_fused_slab<16>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
+    else if (SBsel >= 8)
+        dw1d_fused_slab<8>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
     else if (SBsel >= 4)
         dw1d_fused_slab<4>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
-    else
+    else if (SBsel >= 2)
         dw1d_fused_slab<2>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
+    else
+        dw1d_fused_slab<1>(c, spatial, rank, sw, sh, x, w_w, w_h, out, N, stream, pass);
 }
 
 template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E,

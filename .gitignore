@@ -8,3 +8,4 @@ data/
 *.so
 slices/
 *.gen.*
+.ipynb_checkpoints/

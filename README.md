@@ -83,6 +83,7 @@ TORCH_CUDA_ARCH_LIST="X.X" python -m build -v --wheel --no-isolation
 Where `TORCH_CUDA_ARCH_LIST` specifies the CUDA architectures to build for, e.g., "8.0" for Ampere GPUs (not necessary but recommended). After building you can install the wheel produced in the `dist` directory. To control the build process there are multiple helpful flags:
 
 - `DW1D_K_MIN` and `DW1D_K_MAX`: Minimum and maximum kernel size to be compiled.
+- `DW1D_K_VALUES`: Optional sparse list of kernel sizes (e.g. `"3 7 15 31"`), compiled one per translation unit; overrides `DW1D_K_MIN`/`DW1D_K_MAX`. Other K values then raise an error at runtime. Useful for fast benchmark builds.
 - `DW1D_C_MIN`, `DW1D_C_STEP`, and `DW1D_C_MAX`: Minimum, step, and maximum of the regular channel walk. The minimum and step must be positive multiples of 32; both default to 32. C=3 is a separate specialization and is always compiled, regardless of `DW1D_C_MIN`. For example, min 64, step 32, max 128 compiles C=3,64,96,128. `DW1D_C_MAX=3` selects only the C=3 specialization.
 - `DW1D_S_VALUES`: Stride values to be supported as a list. Using values larger than 4 is untested.
 - `DW1D_DTYPES`: Data types to be compiled as a list. Options: `f32`, `fp16`, `bf16`.
