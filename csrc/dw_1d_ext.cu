@@ -37,6 +37,44 @@ static int dw1d_fused_sb_override()
     return sb;
 }
 
+// Pure slab-size rule (powers of two in [1, 32]). The fused path pays off only when HBM is slow
+// relative to the per-slab fixed costs (launches, W->H drain): measured on L4 (300 GB/s), fused
+// with L2-resident slabs is up to 2x faster than separate, while on A100 (1.55 TB/s) reuse never
+// wins and the whole-batch slab (SB=32, launch amortization) is fastest. With slow HBM, the best
+// SB on L4 keeps each slab buffer (mid, and dmid in the backward) at ~L2/6.
+static inline int dw1d_fused_sb_rule(long long l2_bytes, double hbm_gbs, long long plane_bytes)
+{
+    if (hbm_gbs <= 0.0 || hbm_gbs > 1000.0 || l2_bytes <= 0 || plane_bytes <= 0)
+        return 32;
+    const long long fit = (l2_bytes / 6) / plane_bytes;
+    int sb = 1;
+    while (sb < 32 && 2LL * sb <= fit)
+        sb *= 2;
+    return sb;
+}
+
+// SB for the current device, unless DW1D_FUSED_SB overrides it. plane_bytes = one W-pass
+// intermediate plane (H * Wout * C * sizeof(E)).
+static int dw1d_fused_sb(int device, long long plane_bytes)
+{
+    if (dw1d_fused_sb_override() > 0)
+        return dw1d_fused_sb_override();
+    static long long l2[64];
+    static double bw[64];
+    if (device < 0 || device >= 64)
+        return 32;
+    if (l2[device] == 0)
+    {
+        int l2b = 0, clk_khz = 0, bus_bits = 0;
+        cudaDeviceGetAttribute(&l2b, cudaDevAttrL2CacheSize, device);
+        cudaDeviceGetAttribute(&clk_khz, cudaDevAttrMemoryClockRate, device);
+        cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, device);
+        bw[device] = 2.0 * clk_khz * 1e3 * (bus_bits / 8.0) / 1e9; // DDR: 2 transfers per clock
+        l2[device] = l2b > 0 ? l2b : -1;
+    }
+    return dw1d_fused_sb_rule(l2[device], bw[device], plane_bytes);
+}
+
 // 16-bit element type E (half / __nv_bfloat16) -> torch dtype + c10 storage type.
 template <typename E>
 struct Dw1dTorchType;
@@ -443,15 +481,8 @@ Dw1dForwardResult dw_1d_fused_cuda(
     const float *w_h_ptr = w_h_contig.const_data_ptr<float>();
     float *out_ptr = out.mutable_data_ptr<float>();
 
-    // Slab size, keyed off the larger spatial extent. Re-tuned on A100/sm_80 (40MB L2):
-    // the L40S-era thresholds (32/8/2) assumed the mid slab should stay L2-resident, but at
-    // the shapes where the choice matters the mid slab exceeds L2 anyway and launch/wave
-    // amortization dominates -- SB=32 (whole-batch slab) measured fastest at every dmax
-    // bucket for BOTH passes, up to +40% vs the old picks at K>=63, d>=64 (the only
-    // counterexamples are ~3.5% cells: fwd K9/d64 prefers 8, back K127/d32 prefers 16).
-    const int dmax = sp[rank - 1] > sp[rank - 2] ? sp[rank - 1] : sp[rank - 2];
-    (void)dmax;
-    const int SBsel = dw1d_fused_sb_override() > 0 ? dw1d_fused_sb_override() : 32;
+    // Slab size from L2 size and HBM bandwidth (see dw1d_fused_sb_rule).
+    const int SBsel = dw1d_fused_sb(x.get_device_index(), (long long)sp[rank - 2] * Wout * C * (long long)sizeof(float));
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
@@ -536,10 +567,8 @@ Dw1dFusedBackwardResult dw_1d_fused_back_cuda(
     STD_TORCH_CHECK(grad_contig.size(rank) == Wout, "Expected grad's W extent to be ", Wout, " (W=", sp[rank - 1], ", stride_w=", stride_w, "), but got ", grad_contig.size(rank));
     STD_TORCH_CHECK(grad_contig.size(rank - 1) == Hout, "Expected grad's H extent to be ", Hout, " (H=", sp[rank - 2], ", stride_h=", stride_h, "), but got ", grad_contig.size(rank - 1));
 
-    // Slab size (see the forward twin's comment): SB=32 everywhere, re-measured on A100.
-    const int dmax = sp[rank - 1] > sp[rank - 2] ? sp[rank - 1] : sp[rank - 2];
-    (void)dmax;
-    const int SB = dw1d_fused_sb_override() > 0 ? dw1d_fused_sb_override() : 32;
+    // Slab size from L2 size and HBM bandwidth (see dw1d_fused_sb_rule).
+    const int SB = dw1d_fused_sb(x.get_device_index(), (long long)sp[rank - 2] * Wout * C * (long long)sizeof(float));
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
@@ -910,12 +939,8 @@ Dw1dForwardResult dw_1d_fused_h2_cuda(
     const E *w_h_ptr = dw1d_cptr<E>(w_h_contig);
     E *out_ptr = dw1d_mptr<E>(out);
 
-    const int dmax = sp[rank - 1] > sp[rank - 2] ? sp[rank - 1] : sp[rank - 2];
-    const int SBsel = dw1d_fused_sb_override() > 0 ? dw1d_fused_sb_override()
-                      : (dmax <= 32)                ? 32
-                      : (dmax <= 64)                ? 16
-                      : (dmax <= 128)               ? 4
-                                                    : 2;
+    // Slab size from L2 size and HBM bandwidth (see dw1d_fused_sb_rule).
+    const int SBsel = dw1d_fused_sb(x.get_device_index(), (long long)sp[rank - 2] * Wout * C * (long long)sizeof(E));
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
@@ -999,12 +1024,8 @@ Dw1dFusedBackwardResult dw_1d_fused_back_h2_cuda(
     STD_TORCH_CHECK(grad_contig.size(rank) == Wout, "Expected grad's W extent to be ", Wout, " (W=", sp[rank - 1], ", stride_w=", stride_w, "), but got ", grad_contig.size(rank));
     STD_TORCH_CHECK(grad_contig.size(rank - 1) == Hout, "Expected grad's H extent to be ", Hout, " (H=", sp[rank - 2], ", stride_h=", stride_h, "), but got ", grad_contig.size(rank - 1));
 
-    const int dmax = sp[rank - 1] > sp[rank - 2] ? sp[rank - 1] : sp[rank - 2];
-    const int SB = dw1d_fused_sb_override() > 0 ? dw1d_fused_sb_override()
-                   : (dmax <= 32)                ? 32
-                   : (dmax <= 64)                ? 16
-                   : (dmax <= 128)               ? 4
-                                                 : 2;
+    // Slab size from L2 size and HBM bandwidth (see dw1d_fused_sb_rule).
+    const int SB = dw1d_fused_sb(x.get_device_index(), (long long)sp[rank - 2] * Wout * C * (long long)sizeof(E));
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
