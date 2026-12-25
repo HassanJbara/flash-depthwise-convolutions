@@ -9,3 +9,5 @@ data/
 slices/
 *.gen.*
 .ipynb_checkpoints/
+benchmarks/results
+*.zip

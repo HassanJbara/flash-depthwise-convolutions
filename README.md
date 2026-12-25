@@ -3,6 +3,7 @@
 ![comparison between ours and torch](assets/comparison.png)
 
 These are kernels for applying a 1D depthwise (causal) convolution on *any-D* tensor. In the 2D case it is equivalent to PyTorch's:
+
 ```py
 from flash_depthwise.modules import DepthwiseConv1d
 
@@ -64,10 +65,9 @@ differentiably, just like weights. Transposed operations remain bias-free.
 - Supported strides are 1, 2, 3, 4.
 - Performance tuned for A100 specifically, so performance on other GPUs may vary.
 
-
 ## Building and Installing
 
-Requirements for just using the kernels is PyTorch 3.10+. Some prebuilt wheels may be available on the releases page. For building from source you additionally need:
+Requirements for just using the kernels is PyTorch 2.10+ and Python 3.10+. Some prebuilt wheels may be available on the releases page. For building from source you additionally need:
 
 - Ninja
 - Pip's `build`, `setuptools` and `wheel`.
