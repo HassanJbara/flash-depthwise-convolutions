@@ -5,6 +5,7 @@ import pathlib
 import torch
 
 _SENTINEL = "_flash_depthwise_registrations_done"
+_SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 def _load_extension() -> None:
@@ -38,11 +39,11 @@ def _dw1d_fused_out_shape(x, stride_w, stride_h):
     return shape
 
 
-def _check_tensors(x, weights, dtype):
-    torch._check(x.dtype == dtype)
+def _check_tensors(x, weights):
+    torch._check(x.dtype in _SUPPORTED_DTYPES)
     torch._check(x.device.type == "cuda")
     for weight in weights:
-        torch._check(weight.dtype == dtype and weight.device == x.device)
+        torch._check(weight.dtype == x.dtype and weight.device == x.device)
         torch._check(weight.dim() == 2 and weight.shape[1] == x.shape[-1])
 
 
@@ -53,41 +54,40 @@ def _check_biases(x, biases):
             torch._check(bias.dtype == x.dtype and bias.device == x.device)
 
 
-def _forward_fake(x, weights, shape, dtype, activation, save, biases=()):
-    _check_tensors(x, weights, dtype)
+def _forward_fake(x, weights, shape, activation, save, biases=()):
+    _check_tensors(x, weights)
     _check_biases(x, biases)
     torch._check(activation in (0, 1, 2))
     return x.new_empty(shape), x.new_empty(shape) if activation and save else None
 
 
-def _back_fake(grad, x, weights, shape, dtype, activation, preactivation):
-    _check_tensors(x, weights, dtype)
+def _back_fake(grad, x, weights, shape, activation, preactivation):
+    _check_tensors(x, weights)
     torch._check(grad.shape == tuple(shape))
-    torch._check(grad.dtype == dtype and grad.device == x.device)
+    torch._check(grad.dtype == x.dtype and grad.device == x.device)
     torch._check(activation in (0, 1, 2))
     if activation:
         torch._check(preactivation is not None)
         torch._check(preactivation.shape == grad.shape)
-        torch._check(preactivation.dtype == dtype and preactivation.device == x.device)
+        torch._check(
+            preactivation.dtype == x.dtype and preactivation.device == x.device
+        )
     return (
         x.new_empty(x.shape),
         *(weight.new_empty(weight.shape) for weight in weights),
     )
 
 
-def _register_conv(name, back_name, dtype, kind):
+def _register_conv(name, back_name, kind):
     if not hasattr(torch.ops.flash_depthwise, name):
         return
     if kind == "single":
 
-        def forward_fake(
-            x, w, axis, stride=1, activation=0, save=False, bias=None
-        ):
+        def forward_fake(x, w, axis, stride=1, activation=0, save=False, bias=None):
             return _forward_fake(
                 x,
                 (w,),
                 _dw1d_out_shape(x, axis, stride),
-                dtype,
                 activation,
                 save,
                 (bias,),
@@ -108,7 +108,6 @@ def _register_conv(name, back_name, dtype, kind):
                 x,
                 (w,),
                 _dw1d_out_shape(x, axis, stride),
-                dtype,
                 activation,
                 preactivation,
             )
@@ -132,7 +131,6 @@ def _register_conv(name, back_name, dtype, kind):
                 x,
                 (w_w, w_h),
                 _dw1d_fused_out_shape(x, stride_w, stride_h),
-                dtype,
                 activation,
                 save,
                 (bias_w, bias_h),
@@ -157,7 +155,6 @@ def _register_conv(name, back_name, dtype, kind):
                 x,
                 (w_w, w_h),
                 _dw1d_fused_out_shape(x, stride_w, stride_h),
-                dtype,
                 activation,
                 preactivation,
             )
@@ -171,12 +168,12 @@ def _register_conv(name, back_name, dtype, kind):
 
         def forward_fake(x, w, activation=0, save=False, bias=None):
             torch._check(x.dim() == 4 and x.shape[1] == 1)
-            return _forward_fake(x, (w,), x.shape, dtype, activation, save, (bias,))
+            return _forward_fake(x, (w,), x.shape, activation, save, (bias,))
 
-        def backward_fake(grad, x, w, activation=0, preactivation=None, bias_grad=False):
-            gradients = _back_fake(
-                grad, x, (w,), x.shape, dtype, activation, preactivation
-            )
+        def backward_fake(
+            grad, x, w, activation=0, preactivation=None, bias_grad=False
+        ):
+            gradients = _back_fake(grad, x, (w,), x.shape, activation, preactivation)
             return (*gradients, x.new_empty((x.shape[-1],)) if bias_grad else None)
 
     def setup(ctx, inputs, output):
@@ -230,12 +227,12 @@ def _register_conv(name, back_name, dtype, kind):
     )
 
 
-def _register_transposed(name, back_name, dtype):
+def _register_transposed(name, back_name):
     if not hasattr(torch.ops.flash_depthwise, name):
         return
 
     def forward_fake(x, w, axis, stride=1, output_padding=0):
-        _check_tensors(x, (w,), dtype)
+        _check_tensors(x, (w,))
         _dw1d_out_shape(x, axis, stride)
         torch._check(0 <= output_padding < stride)
         shape = list(x.shape)
@@ -244,8 +241,8 @@ def _register_transposed(name, back_name, dtype):
         return x.new_empty(shape)
 
     def backward_fake(grad, x, w, axis, stride=1):
-        _check_tensors(x, (w,), dtype)
-        torch._check(grad.dtype == dtype and grad.device == x.device)
+        _check_tensors(x, (w,))
+        torch._check(grad.dtype == x.dtype and grad.device == x.device)
         return x.new_empty(x.shape), w.new_empty(w.shape)
 
     def setup(ctx, inputs, output):
@@ -269,19 +266,8 @@ def ensure_registered() -> None:
     if getattr(torch.ops.flash_depthwise, _SENTINEL, False):
         return
     _load_extension()
-    for dtype, suffix, single in (
-        (torch.float32, "", "dw_1d"),
-        (torch.float16, "_half", "dw_1d_half_pipe"),
-        (torch.bfloat16, "_bf16", "dw_1d_bf16"),
-    ):
-        _register_conv(single, "dw_1d_back" + suffix, dtype, "single")
-        _register_conv(
-            "dw_1d_causal" + suffix, "dw_1d_causal_back" + suffix, dtype, "causal"
-        )
-        _register_conv(
-            "dw_1d_fused" + suffix, "dw_1d_fused_back" + suffix, dtype, "fused"
-        )
-        _register_transposed(
-            "dw_1d_transposed" + suffix, "dw_1d_transposed_back" + suffix, dtype
-        )
+    _register_conv("dw_1d", "dw_1d_back", "single")
+    _register_conv("dw_1d_causal", "dw_1d_causal_back", "causal")
+    _register_conv("dw_1d_fused", "dw_1d_fused_back", "fused")
+    _register_transposed("dw_1d_transposed", "dw_1d_transposed_back")
     setattr(torch.ops.flash_depthwise, _SENTINEL, True)

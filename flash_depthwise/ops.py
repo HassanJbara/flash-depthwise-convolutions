@@ -8,6 +8,8 @@ from ._registration import ensure_registered
 
 ensure_registered()
 
+_SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
 
 def _activation_code(activation: Literal["relu", "silu", "none"] | None) -> int:
     if activation is None or activation == "none":
@@ -26,19 +28,11 @@ def _check_spatial_ndim(x: torch.Tensor) -> None:
         )
 
 
-def _dtype_op(x: torch.Tensor, names: tuple[str, str, str]):
-    if x.dtype == torch.float32:
-        name = names[0]
-    elif x.dtype == torch.float16:
-        name = names[1]
-    elif x.dtype == torch.bfloat16:
-        name = names[2]
-    else:
+def _get_op(x: torch.Tensor, name: str):
+    if x.dtype not in _SUPPORTED_DTYPES:
         raise TypeError(f"Unsupported input dtype {x.dtype}")
     if not hasattr(torch.ops.flash_depthwise, name):
-        raise RuntimeError(
-            f"Operation '{name}' for dtype {x.dtype} is not included in this build"
-        )
+        raise RuntimeError(f"Operation '{name}' is not included in this build")
     return getattr(torch.ops.flash_depthwise, name)
 
 
@@ -63,7 +57,7 @@ def dw_1d(
     _check_spatial_ndim(x)
     mode = _activation_code(activation)
     return _convolve(
-        _dtype_op(x, ("dw_1d", "dw_1d_half_pipe", "dw_1d_bf16")),
+        _get_op(x, "dw_1d"),
         (x, w),
         (axis, stride),
         mode,
@@ -82,8 +76,9 @@ def dw_1d_causal(
     if x.ndim != 3:
         raise ValueError(f"Expected x to have shape (N, L, C), got {x.ndim}D")
     mode = _activation_code(activation)
-    op = _dtype_op(x, ("dw_1d_causal", "dw_1d_causal_half", "dw_1d_causal_bf16"))
-    return _convolve(op, (x.unsqueeze(1), w), (), mode, (bias,)).squeeze(1)
+    return _convolve(
+        _get_op(x, "dw_1d_causal"), (x.unsqueeze(1), w), (), mode, (bias,)
+    ).squeeze(1)
 
 
 def dw_1d_fused(
@@ -101,7 +96,7 @@ def dw_1d_fused(
     _check_spatial_ndim(x)
     mode = _activation_code(activation)
     return _convolve(
-        _dtype_op(x, ("dw_1d_fused", "dw_1d_fused_half", "dw_1d_fused_bf16")),
+        _get_op(x, "dw_1d_fused"),
         (x, w_w, w_h),
         (stride_w, stride_h),
         mode,
@@ -120,7 +115,4 @@ def dw_1d_transposed(
     Matches F.conv_transpose*d with padding=K//2 for odd K; adjoint of left=(K-1)//2 for even K.
     """
     _check_spatial_ndim(x)
-    op = _dtype_op(
-        x, ("dw_1d_transposed", "dw_1d_transposed_half", "dw_1d_transposed_bf16")
-    )
-    return op(x, w, axis, stride, output_padding)
+    return _get_op(x, "dw_1d_transposed")(x, w, axis, stride, output_padding)
