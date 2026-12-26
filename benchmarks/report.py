@@ -20,7 +20,8 @@ OURS_3D = {"fd_separate": "FlashDepthwise (Separate W,H,Z)", "fd_fused": "FlashD
 
 
 def load(path):
-    rows = list(csv.DictReader(open(path)))
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
     by_k = defaultdict(dict)
     for r in rows:
         for key in list(r):

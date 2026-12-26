@@ -1,19 +1,14 @@
-"""Single-invocation target for NVIDIA Nsight Compute (`ncu`) profiling on L4."""
+"""Single-invocation target for NVIDIA Nsight Compute (`ncu`) profiling."""
 from __future__ import annotations
 
 import argparse
 import math
-import os
-import sys
-from pathlib import Path
 
 import torch
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-FD_SRC = str((REPO_ROOT.parent / "flash-depthwise-convolutions").resolve())
-sys.path = [p for p in sys.path if os.path.abspath(p or os.getcwd()) != FD_SRC]
+from _common import fd_chain, import_flash_depthwise, make_flush_buffer
 
-from flash_depthwise import dw_1d, dw_1d_fused  # noqa: E402
+dw_1d, dw_1d_fused = import_flash_depthwise()
 
 DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}
 
@@ -35,7 +30,7 @@ def main() -> None:
     )
     dtype = DTYPES[args.dtype]
     C = shape[-1]
-    flush = torch.empty(128 * 2**20, dtype=torch.uint8, device="cuda")
+    flush = make_flush_buffer(128)
 
     x = torch.randn(*shape, device="cuda", dtype=dtype, requires_grad=(args.direction == "fwdbwd"))
     ws = [
@@ -46,25 +41,7 @@ def main() -> None:
     ]
 
     def run_once():
-        if args.dims == 2:
-            if args.mode == "fused":
-                return dw_1d_fused(x, ws[0], ws[1], False, args.stride, args.stride)
-            return dw_1d(dw_1d(x, ws[0], 0, False, args.stride), ws[1], 1, False, args.stride)
-        if args.mode == "fused":
-            return dw_1d(
-                dw_1d_fused(x, ws[0], ws[1], True, args.stride, args.stride),
-                ws[2],
-                2,
-                True,
-                args.stride,
-            )
-        return dw_1d(
-            dw_1d(dw_1d(x, ws[0], 0, True, args.stride), ws[1], 1, True, args.stride),
-            ws[2],
-            2,
-            True,
-            args.stride,
-        )
+        return fd_chain(dw_1d, dw_1d_fused, args.dims, x, ws, args.mode == "fused", args.stride)
 
     go = torch.randn_like(run_once().detach()) if args.direction == "fwdbwd" else None
 

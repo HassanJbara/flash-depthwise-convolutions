@@ -3,8 +3,10 @@
 - `protocol_bench.py`: the paper protocol (L2 flush, CUDA events, best-PyTorch baseline, peak memory). See its docstring.
 - `report.py`: writes `RESULTS.md` and figures from the CSVs in a results directory.
 - `sb_sweep.py`: slab-size (`DW1D_FUSED_SB`) sweep for the fused W->H path against the separate path.
+- `extras_bench.py`: roofline HBM utilization (`--mode roofline`), dense-vs-separable crossover (`--mode crossover`), spatial/channel sweeps (`--mode shapes`), and optional external baselines (`--mode external`).
+- `profile_ncu.sh` / `ncu_target.py`: Nsight Compute (`ncu`) profiling sweep across K.
 
-Results are kept per GPU in `results/<gpu>/` (e.g. `results/a100/`). Performance, the roofline ridge in K and whether the fused L2-slab path beats the separate path depend on the GPU.
+Results are kept per GPU in `benchmarks/results/<gpu>/` (e.g. `benchmarks/results/a100/`). Performance, the roofline ridge in K and whether the fused L2-slab path beats the separate path depend on the GPU.
 
 ## Running on a new GPU
 

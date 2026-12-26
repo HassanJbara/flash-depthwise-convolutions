@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Nsight Compute (ncu) sweep on NVIDIA L4 across K to characterize the empirical ridge.
+# Nsight Compute (ncu) sweep across K to characterize the empirical ridge.
 # Run with sudo privileges for GPU performance counters:
-#   bash scripts/profile_l4_ncu.sh
+#   bash benchmarks/profile_ncu.sh
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 NCU_BIN="${NCU_BIN:-/usr/local/cuda/bin/ncu}"
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
-OUT_DIR="${OUT_DIR:-${REPO_ROOT}/results_extras/l4_ncu}"
+OUT_DIR="${OUT_DIR:-${REPO_ROOT}/benchmarks/results/ncu}"
 DIMS="${DIMS:-2}"
 DTYPE="${DTYPE:-fp16}"
 KS="${KS:-3 15 31 63 127}"

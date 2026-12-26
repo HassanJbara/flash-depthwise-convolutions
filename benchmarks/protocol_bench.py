@@ -6,7 +6,7 @@ Protocol
   * The L2 cache is flushed (128 MB buffer zeroed) before every warm-up and timed call,
     outside the timed region, so no implementation benefits from warm-cache hits.
   * "Best PyTorch" = fastest of nn.Conv{2,3}d(groups=C) in NC(D)HW, channels_last(_3d),
-    the transpose-to-W trick from kernels.ipynb, and torch.compile of the first two.
+    the transpose-to-W trick, and torch.compile of the first two.
     2D: every variant gets the full protocol. 3D (PyTorch Conv3d is very slow): every
     baseline is screened (1 warm-up + 2 flushed calls) and only the fastest PyTorch
     variant / dense layout per metric gets the full protocol (disable with --no-screen).
@@ -24,19 +24,26 @@ import argparse
 import csv
 import json
 import math
-import os
-import sys
-import time
 from pathlib import Path
 
 import torch
 import torch._dynamo
 import torch.nn as nn
 
-# Import the installed wheel, not the uncompiled source tree next to this script.
-_REPO = str(Path(__file__).resolve().parents[1])
-sys.path = [p for p in sys.path if os.path.abspath(p or os.getcwd()) != _REPO]
-from flash_depthwise import dw_1d, dw_1d_fused  # noqa: E402
+from _common import (
+    RESULTS_DIR,
+    bench_cuda,
+    fd_chain,
+    import_flash_depthwise,
+    make_flush_buffer,
+    make_fns,
+    make_torch_convs,
+    peak_mem_mb,
+    transpose_trick,
+    write_csv,
+)
+
+dw_1d, dw_1d_fused = import_flash_depthwise()
 
 torch.backends.cudnn.benchmark = True
 torch._dynamo.config.cache_size_limit = 256
@@ -45,59 +52,6 @@ torch._dynamo.config.accumulated_cache_size_limit = 4096
 KS = (3, 7, 15, 31, 63, 127)
 DTYPES = {"fp16": torch.float16, "fp32": torch.float32, "bf16": torch.bfloat16}
 FLUSH: torch.Tensor
-
-
-def bench(fn, warmup=20, iters=100, slow_ms=150.0):
-    """Mean/median/std ms per call with an L2 flush before every call."""
-    for i in range(warmup):
-        FLUSH.zero_()
-        if i == 1:
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-        fn()
-        if i == 1:
-            torch.cuda.synchronize()
-            if (time.perf_counter() - t0) * 1e3 > slow_ms:
-                iters = min(iters, 50)
-    torch.cuda.synchronize()
-    events = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
-              for _ in range(iters)]
-    for start, end in events:
-        FLUSH.zero_()
-        start.record()
-        fn()
-        end.record()
-    torch.cuda.synchronize()
-    times = sorted(s.elapsed_time(e) for s, e in events)
-    mean = sum(times) / len(times)
-    std = math.sqrt(sum((t - mean) ** 2 for t in times) / len(times))
-    return {"mean_ms": mean, "median_ms": times[len(times) // 2], "std_ms": std, "iters": iters}
-
-
-def peak_mem_mb(fn):
-    """Extra memory (MB) allocated at peak during one call, above what was resident before."""
-    torch.cuda.synchronize()
-    base = torch.cuda.memory_allocated()
-    torch.cuda.reset_peak_memory_stats()
-    fn()
-    torch.cuda.synchronize()
-    return (torch.cuda.max_memory_allocated() - base) / 2**20
-
-
-def make_fns(fwd, leaves):
-    """{'fwd': inference forward, 'fwdbwd': forward + grads of all leaves}."""
-    go = []
-
-    def fwd_only():
-        with torch.no_grad():
-            return fwd()
-
-    def step():
-        if not go:  # upstream gradient, built once outside any timed call
-            go.append(torch.randn_like(fwd_only()))
-        torch.autograd.grad(fwd(), leaves, grad_outputs=go[0])
-
-    return {"fwd": fwd_only, "fwdbwd": step}
 
 
 def quick(fn, calls=2):
@@ -114,45 +68,6 @@ def quick(fn, calls=2):
         torch.cuda.synchronize()
         t += start.elapsed_time(end)
     return t / calls
-
-
-def make_torch_convs(dims, C, K, S, taps, dtype, memory_format=None):
-    """Axis-wise depthwise nn.Conv{2,3}d list (W, H[, Z]) holding `taps` [(K, C), ...]."""
-    Conv = nn.Conv2d if dims == 2 else nn.Conv3d
-    convs = []
-    for axis, w in enumerate(taps):
-        ks, st, pad = [1] * dims, [1] * dims, [0] * dims
-        ks[dims - 1 - axis], st[dims - 1 - axis], pad[dims - 1 - axis] = K, S, K // 2
-        conv = Conv(C, C, tuple(ks), stride=tuple(st), padding=tuple(pad), groups=C, bias=False)
-        conv = conv.to(device="cuda", dtype=dtype)
-        with torch.no_grad():
-            conv.weight.copy_(w.t().reshape(conv.weight.shape))
-        if memory_format is not None:
-            conv = conv.to(memory_format=memory_format)
-        convs.append(conv)
-    return convs
-
-
-def transpose_trick(dims, C, K, S, taps):
-    """Every axis run as a 1xK conv along contiguous W, moving the axis there and back
-    (the transposes are inside the timed region, as in kernels.ipynb)."""
-    ws = [t.t().reshape(C, 1, *([1] * (dims - 1)), K).detach().contiguous().requires_grad_(True)
-          for t in taps]
-    conv = nn.functional.conv2d if dims == 2 else nn.functional.conv3d
-    st = (1,) * (dims - 1) + (S,)
-    pad = (0,) * (dims - 1) + (K // 2,)
-
-    def fwd(x):
-        for axis, w in enumerate(ws):
-            d = x.dim() - 1 - axis  # spatial dim of this axis (W is last)
-            if axis:
-                x = x.transpose(d, -1)
-            x = conv(x, w, stride=st, padding=pad, groups=C)
-            if axis:
-                x = x.transpose(d, -1)
-        return x
-
-    return fwd, ws
 
 
 def build_variants(dims, x, taps, K, S, dtype, compile_pt, dense):
@@ -179,17 +94,10 @@ def build_variants(dims, x, taps, K, S, dtype, compile_pt, dense):
 
     xo = x.detach().requires_grad_(True)
     wo = [t.detach().clone().requires_grad_(True) for t in taps]
-    if dims == 2:
-        variants["fd_separate"] = (
-            lambda: dw_1d(dw_1d(xo, wo[0], 0, False, S), wo[1], 1, False, S), [xo, *wo], "ours")
-        variants["fd_fused"] = (lambda: dw_1d_fused(xo, wo[0], wo[1], False, S, S), [xo, *wo], "ours")
-    else:
-        variants["fd_separate"] = (
-            lambda: dw_1d(dw_1d(dw_1d(xo, wo[0], 0, True, S), wo[1], 1, True, S), wo[2], 2, True, S),
-            [xo, *wo], "ours")
-        variants["fd_fused"] = (
-            lambda: dw_1d(dw_1d_fused(xo, wo[0], wo[1], True, S, S), wo[2], 2, True, S),
-            [xo, *wo], "ours")
+    variants["fd_separate"] = (
+        lambda: fd_chain(dw_1d, dw_1d_fused, dims, xo, wo, False, S), [xo, *wo], "ours")
+    variants["fd_fused"] = (
+        lambda: fd_chain(dw_1d, dw_1d_fused, dims, xo, wo, True, S), [xo, *wo], "ours")
 
     if dense:  # non-separable K^3 depthwise nn.Conv3d (crossover baseline)
         for tag, xin, fmt in (("nchw", x_nc, None), ("channels_last", x_cl, mf)):
@@ -260,7 +168,7 @@ def run_sweep(name, dims, shape, dtype, Ks, S, args, dense_Ks=()):
                     if metric in full[vname]:
                         fn = fns[vname][metric]
                         rec.update({f"{metric}_{k}": v
-                                    for k, v in bench(fn, args.warmup, args.iters).items()})
+                                    for k, v in bench_cuda(fn, FLUSH, args.warmup, args.iters).items()})
                         rec[f"{metric}_peak_mb"] = peak_mem_mb(fn)
             except torch.OutOfMemoryError:
                 rec["error"] = "OOM"
@@ -303,12 +211,12 @@ def main():
                    help="3D: fully benchmark every PyTorch variant instead of screening")
     p.add_argument("--only", nargs="+", default=None,
                    help="benchmark only these variants and merge them into the existing CSVs")
-    p.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "results")
+    p.add_argument("--out", type=Path, default=RESULTS_DIR)
     args = p.parse_args()
     if args.warmup < 20 or not 50 <= args.iters <= 100:
         p.error("protocol requires --warmup >= 20 and 50 <= --iters <= 100")
 
-    FLUSH = torch.empty(128 * 2**20, dtype=torch.uint8, device="cuda")
+    FLUSH = make_flush_buffer(128)
     args.out.mkdir(parents=True, exist_ok=True)
     meta = {"gpu": torch.cuda.get_device_name(), "torch": torch.__version__,
             "cuda": torch.version.cuda, "cudnn": torch.backends.cudnn.version(),
@@ -326,11 +234,7 @@ def main():
             fresh = {(str(r["K"]), r["variant"]) for r in rows}
             rows = [r for r in old if (r["K"], r["variant"]) not in fresh] + rows
             rows.sort(key=lambda r: int(r["K"]))
-        keys = list(dict.fromkeys(k for r in rows for k in r))
-        with open(path, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=keys)
-            writer.writeheader()
-            writer.writerows(rows)
+        write_csv(path, rows)
 
 
 if __name__ == "__main__":
