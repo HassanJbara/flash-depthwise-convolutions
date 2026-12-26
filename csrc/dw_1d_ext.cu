@@ -160,9 +160,9 @@ static std::optional<torch::stable::Tensor> dw1d_saved(const torch::stable::Tens
 }
 
 // Spatial extents in memory order (2D {H,W}, 3D {Z,H,W}) -- the layout the kernels index with.
-static inline int dw1d_spatial_of(const torch::stable::Tensor &x, bool use_3d, int *sp)
+static inline int dw1d_spatial_of(const torch::stable::Tensor &x, int *sp)
 {
-    const int rank = use_3d ? 3 : 2;
+    const int rank = (int)x.dim() - 2;
     for (int i = 0; i < rank; ++i)
         sp[i] = (int)x.size(1 + i);
     return rank;
@@ -176,7 +176,6 @@ Dw1dForwardResult dw_1d_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis = 0,
-    const bool use_3d = false,
     const int64_t stride = 1,
     const int64_t activation = 0, const bool save = false,
     const std::optional<torch::stable::Tensor> &bias = std::nullopt)
@@ -185,17 +184,10 @@ Dw1dForwardResult dw_1d_cuda(
     STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
-    if (use_3d)
-    {
-        STD_TORCH_CHECK(x.dim() == 5, "Expected 5D input for 3D mode, but got ", x.dim(), "D");
-    }
-    else
-    {
-        STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
-    }
+    STD_TORCH_CHECK(x.dim() == 4 || x.dim() == 5, "Expected 4D or 5D input, but got ", x.dim(), "D");
     STD_TORCH_CHECK(w.dim() == 2);
     STD_TORCH_CHECK(axis == 0 || axis == 1 || axis == 2, "axis must be 0 (width), 1 (height), or 2 (depth)");
-    STD_TORCH_CHECK(axis != 2 || use_3d, "axis=2 (depth) is only valid for 3D mode");
+    STD_TORCH_CHECK(axis != 2 || x.dim() == 5, "axis=2 (depth) is only valid for 5D input");
     STD_TORCH_CHECK(stride >= 1 && stride <= 4, "stride must be an integer in [1, 4]");
 
     torch::stable::Tensor x_contig = torch::stable::contiguous(x);
@@ -204,11 +196,11 @@ Dw1dForwardResult dw_1d_cuda(
                                                                : Dw1dAxis::Z;
 
     int sp[3];
-    const int rank = dw1d_spatial_of(x_contig, use_3d, sp);
+    const int rank = dw1d_spatial_of(x_contig, sp);
 
     int N = x_contig.size(0);
     int D = sp[rank - 1 - axis];
-    int C = use_3d ? x_contig.size(4) : x_contig.size(3);
+    int C = x_contig.size(x_contig.dim() - 1);
     int K = w_contig.size(0);
 
     dw1d_check_channels(C);
@@ -426,7 +418,6 @@ Dw1dForwardResult dw_1d_fused_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w_w,
     const torch::stable::Tensor &w_h,
-    const bool use_3d = false,
     const int64_t stride_w = 1,
     const int64_t stride_h = 1,
     const int64_t activation = 0, const bool save = false,
@@ -439,14 +430,7 @@ Dw1dForwardResult dw_1d_fused_cuda(
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w_w.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w_h.device().type() == torch::headeronly::DeviceType::CUDA);
-    if (use_3d)
-    {
-        STD_TORCH_CHECK(x.dim() == 5, "Expected 5D input for 3D mode, but got ", x.dim(), "D");
-    }
-    else
-    {
-        STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
-    }
+    STD_TORCH_CHECK(x.dim() == 4 || x.dim() == 5, "Expected 4D or 5D input, but got ", x.dim(), "D");
     STD_TORCH_CHECK(w_w.dim() == 2);
     STD_TORCH_CHECK(w_h.dim() == 2);
     STD_TORCH_CHECK(stride_w >= 1 && stride_w <= 4, "stride_w must be an integer in [1, 4]");
@@ -457,10 +441,10 @@ Dw1dForwardResult dw_1d_fused_cuda(
     torch::stable::Tensor w_h_contig = torch::stable::contiguous(w_h);
 
     int sp[3];
-    const int rank = dw1d_spatial_of(x_contig, use_3d, sp);
+    const int rank = dw1d_spatial_of(x_contig, sp);
 
     int N = x_contig.size(0);
-    int C = use_3d ? x_contig.size(4) : x_contig.size(3);
+    int C = x_contig.size(x_contig.dim() - 1);
     int K = w_w_contig.size(0);
 
     dw1d_check_channels(C);
@@ -503,7 +487,6 @@ Dw1dFusedBackwardResult dw_1d_fused_back_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w_w,
     const torch::stable::Tensor &w_h,
-    const bool use_3d = false,
     const int64_t stride_w = 1,
     const int64_t stride_h = 1, const int64_t activation = 0,
     const std::optional<torch::stable::Tensor> &preactivation = std::nullopt,
@@ -518,16 +501,8 @@ Dw1dFusedBackwardResult dw_1d_fused_back_cuda(
     STD_TORCH_CHECK(w_w.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w_h.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(grad.device().type() == torch::headeronly::DeviceType::CUDA);
-    if (use_3d)
-    {
-        STD_TORCH_CHECK(x.dim() == 5, "Expected 5D input for 3D mode, but got ", x.dim(), "D");
-        STD_TORCH_CHECK(grad.dim() == 5, "Expected 5D grad for 3D mode, but got ", grad.dim(), "D");
-    }
-    else
-    {
-        STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
-        STD_TORCH_CHECK(grad.dim() == 4, "Expected 4D grad, but got ", grad.dim(), "D");
-    }
+    STD_TORCH_CHECK(x.dim() == 4 || x.dim() == 5, "Expected 4D or 5D input, but got ", x.dim(), "D");
+    STD_TORCH_CHECK(grad.dim() == x.dim(), "Expected ", x.dim(), "D grad, but got ", grad.dim(), "D");
     STD_TORCH_CHECK(w_w.dim() == 2);
     STD_TORCH_CHECK(w_h.dim() == 2);
     STD_TORCH_CHECK(stride_w >= 1 && stride_w <= 4, "stride_w must be an integer in [1, 4]");
@@ -550,10 +525,10 @@ Dw1dFusedBackwardResult dw_1d_fused_back_cuda(
     float *dW_h_ptr = dW_h.mutable_data_ptr<float>();
 
     int sp[3];
-    const int rank = dw1d_spatial_of(x_contig, use_3d, sp);
+    const int rank = dw1d_spatial_of(x_contig, sp);
 
     int N = x_contig.size(0);
-    int C = use_3d ? x_contig.size(4) : x_contig.size(3);
+    int C = x_contig.size(x_contig.dim() - 1);
     int K = w_w_contig.size(0);
 
     dw1d_check_channels(C);
@@ -590,7 +565,6 @@ Dw1dBackwardResult dw_1d_back_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis,
-    const bool use_3d = false,
     const int64_t stride = 1, const int64_t activation = 0,
     const std::optional<torch::stable::Tensor> &preactivation = std::nullopt, const bool bias_grad = false)
 {
@@ -600,19 +574,11 @@ Dw1dBackwardResult dw_1d_back_cuda(
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(grad.device().type() == torch::headeronly::DeviceType::CUDA);
-    if (use_3d)
-    {
-        STD_TORCH_CHECK(x.dim() == 5, "Expected 5D input for 3D mode, but got ", x.dim(), "D");
-        STD_TORCH_CHECK(grad.dim() == 5, "Expected 5D grad for 3D mode, but got ", grad.dim(), "D");
-    }
-    else
-    {
-        STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
-        STD_TORCH_CHECK(grad.dim() == 4, "Expected 4D grad, but got ", grad.dim(), "D");
-    }
+    STD_TORCH_CHECK(x.dim() == 4 || x.dim() == 5, "Expected 4D or 5D input, but got ", x.dim(), "D");
+    STD_TORCH_CHECK(grad.dim() == x.dim(), "Expected ", x.dim(), "D grad, but got ", grad.dim(), "D");
     STD_TORCH_CHECK(w.dim() == 2);
     STD_TORCH_CHECK(axis == 0 || axis == 1 || axis == 2, "axis must be 0 (width) or 1 (height) or 2 (depth)");
-    STD_TORCH_CHECK(axis != 2 || use_3d, "axis=2 (depth) is only valid for 3D mode");
+    STD_TORCH_CHECK(axis != 2 || x.dim() == 5, "axis=2 (depth) is only valid for 5D input");
     STD_TORCH_CHECK(stride >= 1 && stride <= 4, "stride must be an integer in [1, 4]");
 
     torch::stable::Tensor x_contig = torch::stable::contiguous(x);
@@ -630,11 +596,11 @@ Dw1dBackwardResult dw_1d_back_cuda(
     float *dX_ptr = dX.mutable_data_ptr<float>();
 
     int sp[3];
-    const int rank = dw1d_spatial_of(x_contig, use_3d, sp);
+    const int rank = dw1d_spatial_of(x_contig, sp);
 
     int N = x_contig.size(0);
     int D = sp[rank - 1 - axis];
-    int C = use_3d ? x_contig.size(4) : x_contig.size(3);
+    int C = x_contig.size(x_contig.dim() - 1);
     int K = w_contig.size(0);
 
     dw1d_check_channels(C);
@@ -674,7 +640,6 @@ torch::stable::Tensor dw_1d_transposed_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis = 0,
-    const bool use_3d = false,
     const int64_t stride = 1,
     const int64_t output_padding = 0)
 {
@@ -682,17 +647,10 @@ torch::stable::Tensor dw_1d_transposed_cuda(
     STD_TORCH_CHECK(w.scalar_type() == torch::headeronly::ScalarType::Float);
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
-    if (use_3d)
-    {
-        STD_TORCH_CHECK(x.dim() == 5, "Expected 5D input for 3D mode, but got ", x.dim(), "D");
-    }
-    else
-    {
-        STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
-    }
+    STD_TORCH_CHECK(x.dim() == 4 || x.dim() == 5, "Expected 4D or 5D input, but got ", x.dim(), "D");
     STD_TORCH_CHECK(w.dim() == 2);
     STD_TORCH_CHECK(axis == 0 || axis == 1 || axis == 2, "axis must be 0 (width), 1 (height), or 2 (depth)");
-    STD_TORCH_CHECK(axis != 2 || use_3d, "axis=2 (depth) is only valid for 3D mode");
+    STD_TORCH_CHECK(axis != 2 || x.dim() == 5, "axis=2 (depth) is only valid for 5D input");
     STD_TORCH_CHECK(stride >= 1 && stride <= 4, "stride must be an integer in [1, 4]");
     STD_TORCH_CHECK(output_padding >= 0 && output_padding < stride, "output_padding must be in [0, stride)");
 
@@ -702,11 +660,11 @@ torch::stable::Tensor dw_1d_transposed_cuda(
                                                                : Dw1dAxis::Z;
 
     int sp[3];
-    const int rank = dw1d_spatial_of(x_contig, use_3d, sp);
+    const int rank = dw1d_spatial_of(x_contig, sp);
 
     int N = x_contig.size(0);
     int Din = sp[rank - 1 - axis];
-    int C = use_3d ? x_contig.size(4) : x_contig.size(3);
+    int C = x_contig.size(x_contig.dim() - 1);
     int K = w_contig.size(0);
 
     dw1d_check_channels(C);
@@ -748,7 +706,6 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_c
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis,
-    const bool use_3d = false,
     const int64_t stride = 1)
 {
     STD_TORCH_CHECK(x.scalar_type() == torch::headeronly::ScalarType::Float);
@@ -757,19 +714,11 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_c
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(grad.device().type() == torch::headeronly::DeviceType::CUDA);
-    if (use_3d)
-    {
-        STD_TORCH_CHECK(x.dim() == 5, "Expected 5D input for 3D mode, but got ", x.dim(), "D");
-        STD_TORCH_CHECK(grad.dim() == 5, "Expected 5D grad for 3D mode, but got ", grad.dim(), "D");
-    }
-    else
-    {
-        STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
-        STD_TORCH_CHECK(grad.dim() == 4, "Expected 4D grad, but got ", grad.dim(), "D");
-    }
+    STD_TORCH_CHECK(x.dim() == 4 || x.dim() == 5, "Expected 4D or 5D input, but got ", x.dim(), "D");
+    STD_TORCH_CHECK(grad.dim() == x.dim(), "Expected ", x.dim(), "D grad, but got ", grad.dim(), "D");
     STD_TORCH_CHECK(w.dim() == 2);
     STD_TORCH_CHECK(axis == 0 || axis == 1 || axis == 2, "axis must be 0 (width) or 1 (height) or 2 (depth)");
-    STD_TORCH_CHECK(axis != 2 || use_3d, "axis=2 (depth) is only valid for 3D mode");
+    STD_TORCH_CHECK(axis != 2 || x.dim() == 5, "axis=2 (depth) is only valid for 5D input");
     STD_TORCH_CHECK(stride >= 1 && stride <= 4, "stride must be an integer in [1, 4]");
 
     torch::stable::Tensor x_contig = torch::stable::contiguous(x);
@@ -782,11 +731,11 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_c
 
     // grad lives in the transposed op's OUTPUT (D) space, which is what both kernels index.
     int sp[3];
-    const int rank = dw1d_spatial_of(grad_contig, use_3d, sp);
+    const int rank = dw1d_spatial_of(grad_contig, sp);
 
     int N = x_contig.size(0);
     int Dfull = sp[rank - 1 - axis];
-    int C = use_3d ? x_contig.size(4) : x_contig.size(3);
+    int C = x_contig.size(x_contig.dim() - 1);
     int K = w_contig.size(0);
 
     dw1d_check_channels(C);
@@ -819,7 +768,6 @@ Dw1dForwardResult dw_1d_cuda_h2(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis = 0,
-    const bool use_3d = false,
     const int64_t stride = 1,
     const int64_t activation = 0, const bool save = false,
     const std::optional<torch::stable::Tensor> &bias = std::nullopt)
@@ -828,17 +776,10 @@ Dw1dForwardResult dw_1d_cuda_h2(
     STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
-    if (use_3d)
-    {
-        STD_TORCH_CHECK(x.dim() == 5, "Expected 5D input for 3D mode, but got ", x.dim(), "D");
-    }
-    else
-    {
-        STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
-    }
+    STD_TORCH_CHECK(x.dim() == 4 || x.dim() == 5, "Expected 4D or 5D input, but got ", x.dim(), "D");
     STD_TORCH_CHECK(w.dim() == 2);
     STD_TORCH_CHECK(axis == 0 || axis == 1 || axis == 2, "axis must be 0 (width) or 1 (height) or 2 (depth)");
-    STD_TORCH_CHECK(axis != 2 || use_3d, "axis=2 (depth) is only valid for 3D mode");
+    STD_TORCH_CHECK(axis != 2 || x.dim() == 5, "axis=2 (depth) is only valid for 5D input");
     STD_TORCH_CHECK(stride >= 1 && stride <= 4, "stride must be an integer in [1, 4]");
 
     torch::stable::Tensor x_contig = torch::stable::contiguous(x);
@@ -847,11 +788,11 @@ Dw1dForwardResult dw_1d_cuda_h2(
                                                                : Dw1dAxis::Z;
 
     int sp[3];
-    const int rank = dw1d_spatial_of(x_contig, use_3d, sp);
+    const int rank = dw1d_spatial_of(x_contig, sp);
 
     int N = x_contig.size(0);
     int D = sp[rank - 1 - axis];
-    int C = use_3d ? x_contig.size(4) : x_contig.size(3);
+    int C = x_contig.size(x_contig.dim() - 1);
     int K = w_contig.size(0);
 
     dw1d_check_channels(C);
@@ -884,7 +825,6 @@ Dw1dForwardResult dw_1d_fused_h2_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w_w,
     const torch::stable::Tensor &w_h,
-    const bool use_3d = false,
     const int64_t stride_w = 1,
     const int64_t stride_h = 1,
     const int64_t activation = 0, const bool save = false,
@@ -897,14 +837,7 @@ Dw1dForwardResult dw_1d_fused_h2_cuda(
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w_w.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w_h.device().type() == torch::headeronly::DeviceType::CUDA);
-    if (use_3d)
-    {
-        STD_TORCH_CHECK(x.dim() == 5, "Expected 5D input for 3D mode, but got ", x.dim(), "D");
-    }
-    else
-    {
-        STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
-    }
+    STD_TORCH_CHECK(x.dim() == 4 || x.dim() == 5, "Expected 4D or 5D input, but got ", x.dim(), "D");
     STD_TORCH_CHECK(w_w.dim() == 2);
     STD_TORCH_CHECK(w_h.dim() == 2);
     STD_TORCH_CHECK(stride_w >= 1 && stride_w <= 4, "stride_w must be an integer in [1, 4]");
@@ -915,10 +848,10 @@ Dw1dForwardResult dw_1d_fused_h2_cuda(
     torch::stable::Tensor w_h_contig = torch::stable::contiguous(w_h);
 
     int sp[3];
-    const int rank = dw1d_spatial_of(x_contig, use_3d, sp);
+    const int rank = dw1d_spatial_of(x_contig, sp);
 
     int N = x_contig.size(0);
-    int C = use_3d ? x_contig.size(4) : x_contig.size(3);
+    int C = x_contig.size(x_contig.dim() - 1);
     int K = w_w_contig.size(0);
 
     dw1d_check_channels(C);
@@ -960,7 +893,6 @@ Dw1dFusedBackwardResult dw_1d_fused_back_h2_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w_w,
     const torch::stable::Tensor &w_h,
-    const bool use_3d = false,
     const int64_t stride_w = 1,
     const int64_t stride_h = 1, const int64_t activation = 0,
     const std::optional<torch::stable::Tensor> &preactivation = std::nullopt,
@@ -975,16 +907,8 @@ Dw1dFusedBackwardResult dw_1d_fused_back_h2_cuda(
     STD_TORCH_CHECK(w_w.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w_h.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(grad.device().type() == torch::headeronly::DeviceType::CUDA);
-    if (use_3d)
-    {
-        STD_TORCH_CHECK(x.dim() == 5, "Expected 5D input for 3D mode, but got ", x.dim(), "D");
-        STD_TORCH_CHECK(grad.dim() == 5, "Expected 5D grad for 3D mode, but got ", grad.dim(), "D");
-    }
-    else
-    {
-        STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
-        STD_TORCH_CHECK(grad.dim() == 4, "Expected 4D grad, but got ", grad.dim(), "D");
-    }
+    STD_TORCH_CHECK(x.dim() == 4 || x.dim() == 5, "Expected 4D or 5D input, but got ", x.dim(), "D");
+    STD_TORCH_CHECK(grad.dim() == x.dim(), "Expected ", x.dim(), "D grad, but got ", grad.dim(), "D");
     STD_TORCH_CHECK(w_w.dim() == 2);
     STD_TORCH_CHECK(w_h.dim() == 2);
     STD_TORCH_CHECK(stride_w >= 1 && stride_w <= 4, "stride_w must be an integer in [1, 4]");
@@ -1007,10 +931,10 @@ Dw1dFusedBackwardResult dw_1d_fused_back_h2_cuda(
     E *dW_h_ptr = dw1d_mptr<E>(dW_h);
 
     int sp[3];
-    const int rank = dw1d_spatial_of(x_contig, use_3d, sp);
+    const int rank = dw1d_spatial_of(x_contig, sp);
 
     int N = x_contig.size(0);
-    int C = use_3d ? x_contig.size(4) : x_contig.size(3);
+    int C = x_contig.size(x_contig.dim() - 1);
     int K = w_w_contig.size(0);
 
     dw1d_check_channels(C);
@@ -1046,7 +970,6 @@ Dw1dBackwardResult dw_1d_back_cuda_h2(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis,
-    const bool use_3d = false,
     const int64_t stride = 1, const int64_t activation = 0,
     const std::optional<torch::stable::Tensor> &preactivation = std::nullopt, const bool bias_grad = false)
 {
@@ -1056,19 +979,11 @@ Dw1dBackwardResult dw_1d_back_cuda_h2(
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(grad.device().type() == torch::headeronly::DeviceType::CUDA);
-    if (use_3d)
-    {
-        STD_TORCH_CHECK(x.dim() == 5, "Expected 5D input for 3D mode, but got ", x.dim(), "D");
-        STD_TORCH_CHECK(grad.dim() == 5, "Expected 5D grad for 3D mode, but got ", grad.dim(), "D");
-    }
-    else
-    {
-        STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
-        STD_TORCH_CHECK(grad.dim() == 4, "Expected 4D grad, but got ", grad.dim(), "D");
-    }
+    STD_TORCH_CHECK(x.dim() == 4 || x.dim() == 5, "Expected 4D or 5D input, but got ", x.dim(), "D");
+    STD_TORCH_CHECK(grad.dim() == x.dim(), "Expected ", x.dim(), "D grad, but got ", grad.dim(), "D");
     STD_TORCH_CHECK(w.dim() == 2);
     STD_TORCH_CHECK(axis == 0 || axis == 1 || axis == 2, "axis must be 0 (width) or 1 (height)");
-    STD_TORCH_CHECK(axis != 2 || use_3d, "axis=2 (depth) is only valid for 3D mode");
+    STD_TORCH_CHECK(axis != 2 || x.dim() == 5, "axis=2 (depth) is only valid for 5D input");
     STD_TORCH_CHECK(stride >= 1 && stride <= 4, "stride must be an integer in [1, 4]");
 
     torch::stable::Tensor x_contig = torch::stable::contiguous(x);
@@ -1087,9 +1002,9 @@ Dw1dBackwardResult dw_1d_back_cuda_h2(
 
     int N = x_contig.size(0);
     int sp[3];
-    const int rank = dw1d_spatial_of(x_contig, use_3d, sp);
+    const int rank = dw1d_spatial_of(x_contig, sp);
     int D = sp[rank - 1 - axis];
-    int C = use_3d ? x_contig.size(4) : x_contig.size(3);
+    int C = x_contig.size(x_contig.dim() - 1);
     int K = w_contig.size(0);
 
     dw1d_check_channels(C);
@@ -1117,7 +1032,6 @@ torch::stable::Tensor dw_1d_transposed_h2_cuda(
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis = 0,
-    const bool use_3d = false,
     const int64_t stride = 1,
     const int64_t output_padding = 0)
 {
@@ -1125,17 +1039,10 @@ torch::stable::Tensor dw_1d_transposed_h2_cuda(
     STD_TORCH_CHECK(w.scalar_type() == Dw1dTorchType<E>::kType);
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
-    if (use_3d)
-    {
-        STD_TORCH_CHECK(x.dim() == 5, "Expected 5D input for 3D mode, but got ", x.dim(), "D");
-    }
-    else
-    {
-        STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
-    }
+    STD_TORCH_CHECK(x.dim() == 4 || x.dim() == 5, "Expected 4D or 5D input, but got ", x.dim(), "D");
     STD_TORCH_CHECK(w.dim() == 2);
     STD_TORCH_CHECK(axis == 0 || axis == 1 || axis == 2, "axis must be 0 (width), 1 (height), or 2 (depth)");
-    STD_TORCH_CHECK(axis != 2 || use_3d, "axis=2 (depth) is only valid for 3D mode");
+    STD_TORCH_CHECK(axis != 2 || x.dim() == 5, "axis=2 (depth) is only valid for 5D input");
     STD_TORCH_CHECK(stride >= 1 && stride <= 4, "stride must be an integer in [1, 4]");
     STD_TORCH_CHECK(output_padding >= 0 && output_padding < stride, "output_padding must be in [0, stride)");
 
@@ -1145,11 +1052,11 @@ torch::stable::Tensor dw_1d_transposed_h2_cuda(
                                                                : Dw1dAxis::Z;
 
     int sp[3];
-    const int rank = dw1d_spatial_of(x_contig, use_3d, sp);
+    const int rank = dw1d_spatial_of(x_contig, sp);
 
     int N = x_contig.size(0);
     int Din = sp[rank - 1 - axis];
-    int C = use_3d ? x_contig.size(4) : x_contig.size(3);
+    int C = x_contig.size(x_contig.dim() - 1);
     int K = w_contig.size(0);
 
     dw1d_check_channels(C);
@@ -1185,7 +1092,6 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
     const torch::stable::Tensor &x,
     const torch::stable::Tensor &w,
     const int axis,
-    const bool use_3d = false,
     const int64_t stride = 1)
 {
     STD_TORCH_CHECK(x.scalar_type() == Dw1dTorchType<E>::kType);
@@ -1194,19 +1100,11 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
     STD_TORCH_CHECK(x.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(w.device().type() == torch::headeronly::DeviceType::CUDA);
     STD_TORCH_CHECK(grad.device().type() == torch::headeronly::DeviceType::CUDA);
-    if (use_3d)
-    {
-        STD_TORCH_CHECK(x.dim() == 5, "Expected 5D input for 3D mode, but got ", x.dim(), "D");
-        STD_TORCH_CHECK(grad.dim() == 5, "Expected 5D grad for 3D mode, but got ", grad.dim(), "D");
-    }
-    else
-    {
-        STD_TORCH_CHECK(x.dim() == 4, "Expected 4D input, but got ", x.dim(), "D");
-        STD_TORCH_CHECK(grad.dim() == 4, "Expected 4D grad, but got ", grad.dim(), "D");
-    }
+    STD_TORCH_CHECK(x.dim() == 4 || x.dim() == 5, "Expected 4D or 5D input, but got ", x.dim(), "D");
+    STD_TORCH_CHECK(grad.dim() == x.dim(), "Expected ", x.dim(), "D grad, but got ", grad.dim(), "D");
     STD_TORCH_CHECK(w.dim() == 2);
     STD_TORCH_CHECK(axis == 0 || axis == 1 || axis == 2, "axis must be 0 (width) or 1 (height) or 2 (depth)");
-    STD_TORCH_CHECK(axis != 2 || use_3d, "axis=2 (depth) is only valid for 3D mode");
+    STD_TORCH_CHECK(axis != 2 || x.dim() == 5, "axis=2 (depth) is only valid for 5D input");
     STD_TORCH_CHECK(stride >= 1 && stride <= 4, "stride must be an integer in [1, 4]");
 
     torch::stable::Tensor x_contig = torch::stable::contiguous(x);
@@ -1218,11 +1116,11 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
                                                                : Dw1dAxis::Z;
 
     int sp[3];
-    const int rank = dw1d_spatial_of(grad_contig, use_3d, sp);
+    const int rank = dw1d_spatial_of(grad_contig, sp);
 
     int N = x_contig.size(0);
     int Dfull = sp[rank - 1 - axis];
-    int C = use_3d ? x_contig.size(4) : x_contig.size(3);
+    int C = x_contig.size(x_contig.dim() - 1);
     int K = w_contig.size(0);
 
     dw1d_check_channels(C);
@@ -1260,7 +1158,7 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> dw_1d_transposed_back_h
 STABLE_TORCH_LIBRARY(flash_depthwise, m)
 {
 #if DW1D_DTYPES_F32
-    m.def("dw_1d(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d(Tensor x, Tensor w, int axis, int stride=1, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
 #if DW1D_CAUSAL
     m.def("dw_1d_causal(Tensor x, Tensor w, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
     m.def("dw_1d_causal_back(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
@@ -1271,31 +1169,31 @@ STABLE_TORCH_LIBRARY(flash_depthwise, m)
     m.def("dw_1d_causal_half(Tensor x, Tensor w, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
     m.def("dw_1d_causal_back_half(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
 #endif
-    m.def("dw_1d_half_pipe(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
-    m.def("dw_1d_fused_half(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False, Tensor? bias_w=None, Tensor? bias_h=None) -> (Tensor, Tensor?)");
-    m.def("dw_1d_fused_back_half(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None, Tensor? bias_w=None, bool bias_grad_w=False, bool bias_grad_h=False) -> (Tensor, Tensor, Tensor, Tensor?, Tensor?)");
-    m.def("dw_1d_back_half(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
-    m.def("dw_1d_transposed_half(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
-    m.def("dw_1d_transposed_back_half(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
+    m.def("dw_1d_half_pipe(Tensor x, Tensor w, int axis, int stride=1, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_half(Tensor x, Tensor w_w, Tensor w_h, int stride_w=1, int stride_h=1, int activation=0, bool save=False, Tensor? bias_w=None, Tensor? bias_h=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_back_half(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None, Tensor? bias_w=None, bool bias_grad_w=False, bool bias_grad_h=False) -> (Tensor, Tensor, Tensor, Tensor?, Tensor?)");
+    m.def("dw_1d_back_half(Tensor grad, Tensor x, Tensor w, int axis, int stride=1, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
+    m.def("dw_1d_transposed_half(Tensor x, Tensor w, int axis, int stride=1, int output_padding=0) -> Tensor");
+    m.def("dw_1d_transposed_back_half(Tensor grad, Tensor x, Tensor w, int axis, int stride=1) -> (Tensor, Tensor)");
 #endif
 #if DW1D_DTYPES_F32
-    m.def("dw_1d_fused(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False, Tensor? bias_w=None, Tensor? bias_h=None) -> (Tensor, Tensor?)");
-    m.def("dw_1d_fused_back(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None, Tensor? bias_w=None, bool bias_grad_w=False, bool bias_grad_h=False) -> (Tensor, Tensor, Tensor, Tensor?, Tensor?)");
-    m.def("dw_1d_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
-    m.def("dw_1d_transposed(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
-    m.def("dw_1d_transposed_back(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
+    m.def("dw_1d_fused(Tensor x, Tensor w_w, Tensor w_h, int stride_w=1, int stride_h=1, int activation=0, bool save=False, Tensor? bias_w=None, Tensor? bias_h=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_back(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None, Tensor? bias_w=None, bool bias_grad_w=False, bool bias_grad_h=False) -> (Tensor, Tensor, Tensor, Tensor?, Tensor?)");
+    m.def("dw_1d_back(Tensor grad, Tensor x, Tensor w, int axis, int stride=1, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
+    m.def("dw_1d_transposed(Tensor x, Tensor w, int axis, int stride=1, int output_padding=0) -> Tensor");
+    m.def("dw_1d_transposed_back(Tensor grad, Tensor x, Tensor w, int axis, int stride=1) -> (Tensor, Tensor)");
 #endif
 #if DW1D_DTYPES_BF16
 #if DW1D_CAUSAL
     m.def("dw_1d_causal_bf16(Tensor x, Tensor w, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
     m.def("dw_1d_causal_back_bf16(Tensor grad, Tensor x, Tensor w, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
 #endif
-    m.def("dw_1d_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
-    m.def("dw_1d_fused_bf16(Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, bool save=False, Tensor? bias_w=None, Tensor? bias_h=None) -> (Tensor, Tensor?)");
-    m.def("dw_1d_fused_back_bf16(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, bool use_3d, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None, Tensor? bias_w=None, bool bias_grad_w=False, bool bias_grad_h=False) -> (Tensor, Tensor, Tensor, Tensor?, Tensor?)");
-    m.def("dw_1d_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
-    m.def("dw_1d_transposed_bf16(Tensor x, Tensor w, int axis, bool use_3d, int stride=1, int output_padding=0) -> Tensor");
-    m.def("dw_1d_transposed_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, bool use_3d, int stride=1) -> (Tensor, Tensor)");
+    m.def("dw_1d_bf16(Tensor x, Tensor w, int axis, int stride=1, int activation=0, bool save=False, Tensor? bias=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_bf16(Tensor x, Tensor w_w, Tensor w_h, int stride_w=1, int stride_h=1, int activation=0, bool save=False, Tensor? bias_w=None, Tensor? bias_h=None) -> (Tensor, Tensor?)");
+    m.def("dw_1d_fused_back_bf16(Tensor grad, Tensor x, Tensor w_w, Tensor w_h, int stride_w=1, int stride_h=1, int activation=0, Tensor? preactivation=None, Tensor? bias_w=None, bool bias_grad_w=False, bool bias_grad_h=False) -> (Tensor, Tensor, Tensor, Tensor?, Tensor?)");
+    m.def("dw_1d_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, int stride=1, int activation=0, Tensor? preactivation=None, bool bias_grad=False) -> (Tensor, Tensor, Tensor?)");
+    m.def("dw_1d_transposed_bf16(Tensor x, Tensor w, int axis, int stride=1, int output_padding=0) -> Tensor");
+    m.def("dw_1d_transposed_back_bf16(Tensor grad, Tensor x, Tensor w, int axis, int stride=1) -> (Tensor, Tensor)");
 #endif
 }
 

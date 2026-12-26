@@ -22,15 +22,9 @@ from flash_depthwise.modules import (
 )
 from flash_depthwise.ops import (
     dw_1d,
-    dw_1d_bf16,
     dw_1d_causal,
     dw_1d_fused,
-    dw_1d_fused_bf16,
-    dw_1d_fused_half,
-    dw_1d_half_pipe,
     dw_1d_transposed,
-    dw_1d_transposed_bf16,
-    dw_1d_transposed_half,
 )
 
 if not torch.cuda.is_available():
@@ -71,19 +65,32 @@ def test_module_packed_weight_storage(channels, kernel_size):
 @pytest.mark.parametrize("axis", [0, 1])
 def test_module_packed_cuda_backward(axis):
     module = DepthwiseConv1d(64, 11, axis=axis).to(device=DEV, dtype=torch.float16)
-    input_tensor = torch.randn(1, 64, 64, 64, device=DEV, dtype=torch.float16, requires_grad=True)
+    input_tensor = (
+        torch.randn(1, 64, 64, 64, device=DEV, dtype=torch.float16)
+        .contiguous(memory_format=torch.channels_last)
+        .requires_grad_()
+    )
     reference_input = input_tensor.detach().clone().requires_grad_()
     reference_weight = module.weight.detach().clone().requires_grad_()
     reference_bias = module.bias.detach().clone().requires_grad_()
     output = module(input_tensor)
-    expected = ref_dw1d(reference_input, reference_weight.reshape(64, 11).t(), axis, 1,
-                        bias=reference_bias)
+    assert output.is_contiguous(memory_format=torch.channels_last)
+    expected = ref_dw1d(
+        reference_input.movedim(1, -1).contiguous(),
+        reference_weight.reshape(64, 11).t(),
+        axis,
+        1,
+        bias=reference_bias,
+    ).movedim(-1, 1)
     torch.testing.assert_close(output, expected, atol=0.01, rtol=0.01)
     upstream = torch.randn_like(output)
     output.backward(upstream)
     expected.backward(upstream)
-    for actual, reference in ((input_tensor, reference_input), (module.weight, reference_weight),
-                              (module.bias, reference_bias)):
+    for actual, reference in (
+        (input_tensor, reference_input),
+        (module.weight, reference_weight),
+        (module.bias, reference_bias),
+    ):
         torch.testing.assert_close(actual.grad, reference.grad, atol=0.03, rtol=0.01)
     assert module.taps(torch.float16).is_contiguous()
 
@@ -149,8 +156,13 @@ def ref_dw1d_transposed(x_nhwc, w_kc, axis, stride, output_padding=0):
 
 
 def test_transposed_module_configuration():
-    for kwargs in ({"stride": 0}, {"stride": 5}, {"stride": 2, "output_padding": 2},
-                   {"output_padding": -1}, {"axis": 3}):
+    for kwargs in (
+        {"stride": 0},
+        {"stride": 5},
+        {"stride": 2, "output_padding": 2},
+        {"output_padding": -1},
+        {"axis": 3},
+    ):
         with pytest.raises(ValueError):
             DepthwiseConvTranspose1d(32, 5, **kwargs)
     with pytest.raises(ValueError):
@@ -164,24 +176,45 @@ def test_transposed_module_configuration():
     torch.testing.assert_close(module.weight, state["weight"].reshape(32, 1, 5))
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=["f32", "fp16", "bf16"])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16], ids=["f32", "fp16", "bf16"]
+)
 @pytest.mark.parametrize("kernel_size", [5, 6])
 @pytest.mark.parametrize("spatial_dims,axis", [(2, 0), (2, 1), (3, 0), (3, 1), (3, 2)])
 @pytest.mark.parametrize("stride,output_padding", [(1, 0), (2, 0), (2, 1)])
 @pytest.mark.parametrize("bias", [False, True])
-def test_transposed_module_single(dtype, kernel_size, spatial_dims, axis, stride, output_padding, bias):
+def test_transposed_module_single(
+    dtype, kernel_size, spatial_dims, axis, stride, output_padding, bias
+):
     torch.manual_seed(47)
-    module = DepthwiseConvTranspose1d(32, kernel_size, axis, stride, output_padding, bias=bias).to(device=DEV, dtype=dtype)
+    module = DepthwiseConvTranspose1d(
+        32, kernel_size, axis, stride, output_padding, bias=bias
+    ).to(device=DEV, dtype=dtype)
     spatial = (3, 5) if spatial_dims == 2 else (3, 4, 5)
-    inputs = torch.randn(1, *spatial, 32, device=DEV, dtype=dtype, requires_grad=True)
+    memory_format = torch.channels_last if spatial_dims == 2 else torch.channels_last_3d
+    inputs = (
+        torch.randn(1, 32, *spatial, device=DEV, dtype=dtype)
+        .contiguous(memory_format=memory_format)
+        .requires_grad_()
+    )
     reference_input = inputs.detach().clone().requires_grad_()
     reference_weight = module.weight.detach().clone().requires_grad_()
     reference_bias = module.bias.detach().clone().requires_grad_() if bias else None
-    expected = ref_dw1d_transposed(reference_input, reference_weight.reshape(32, kernel_size).t(), axis, stride, output_padding)
+    expected = ref_dw1d_transposed(
+        reference_input.movedim(1, -1).contiguous(),
+        reference_weight.reshape(32, kernel_size).t(),
+        axis,
+        stride,
+        output_padding,
+    )
     if reference_bias is not None:
         expected = expected + reference_bias
+    expected = expected.movedim(-1, 1)
     actual = module(inputs)
-    tolerance = 0.05 if dtype == torch.bfloat16 else 0.01 if dtype == torch.float16 else 1e-4
+    assert actual.is_contiguous(memory_format=memory_format)
+    tolerance = (
+        0.05 if dtype == torch.bfloat16 else 0.01 if dtype == torch.float16 else 1e-4
+    )
     torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
     gradient = torch.randn_like(actual) * 0.01
     actual.backward(gradient)
@@ -190,49 +223,89 @@ def test_transposed_module_single(dtype, kernel_size, spatial_dims, axis, stride
     if bias:
         pairs.append((module.bias, reference_bias))
     for left, right in pairs:
-        torch.testing.assert_close(left.grad, right.grad, atol=tolerance, rtol=tolerance)
+        torch.testing.assert_close(
+            left.grad, right.grad, atol=tolerance, rtol=tolerance
+        )
 
 
 @pytest.mark.parametrize("spatial_dims", [2, 3])
 @pytest.mark.parametrize("output_padding", [0, 1])
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("use_checkpoint", [False, True])
-def test_transposed_module_separable_fp16(spatial_dims, output_padding, bias, use_checkpoint):
+def test_transposed_module_separable_fp16(
+    spatial_dims, output_padding, bias, use_checkpoint
+):
     torch.manual_seed(53)
-    module = SeparableDepthwiseConvTranspose(32, 5, stride=2, output_padding=output_padding,
-                                             checkpoint=use_checkpoint, spatial_dims=spatial_dims, bias=bias).cuda()
+    module = SeparableDepthwiseConvTranspose(
+        32,
+        5,
+        stride=2,
+        output_padding=output_padding,
+        checkpoint=use_checkpoint,
+        spatial_dims=spatial_dims,
+        bias=bias,
+    ).cuda()
     assert module.conv_w.bias is None
     assert (module.conv_h.bias is not None) == (bias and spatial_dims == 2)
     spatial = (3, 5) if spatial_dims == 2 else (3, 4, 5)
     memory_format = torch.channels_last if spatial_dims == 2 else torch.channels_last_3d
-    inputs = torch.randn(1, 32, *spatial, device=DEV).contiguous(memory_format=memory_format).requires_grad_()
+    inputs = (
+        torch.randn(1, 32, *spatial, device=DEV)
+        .contiguous(memory_format=memory_format)
+        .requires_grad_()
+    )
     reference_input = inputs.detach().clone().requires_grad_()
-    layers = [module.conv_w, module.conv_h] + ([module.conv_d] if spatial_dims == 3 else [])
+    layers = [module.conv_w, module.conv_h] + (
+        [module.conv_d] if spatial_dims == 3 else []
+    )
     weights = [layer.weight.detach().clone().requires_grad_() for layer in layers]
     final_bias = layers[-1].bias.detach().clone().requires_grad_() if bias else None
     with torch.autocast("cuda", dtype=torch.float16):
         actual = module(inputs)
         expected = reference_input.movedim(1, -1).contiguous().to(torch.float16)
         for axis, weight in enumerate(weights):
-            expected = ref_dw1d_transposed(expected, weight.reshape(32, 5).t().to(torch.float16), axis, 2, output_padding)
+            expected = ref_dw1d_transposed(
+                expected,
+                weight.reshape(32, 5).t().to(torch.float16),
+                axis,
+                2,
+                output_padding,
+            )
         if final_bias is not None:
             expected = expected + final_bias.to(torch.float16)
         expected = expected.movedim(-1, 1)
-    assert actual.shape == (1, 32, *[(size - 1) * 2 + 1 + output_padding for size in spatial])
+    assert actual.shape == (
+        1,
+        32,
+        *[(size - 1) * 2 + 1 + output_padding for size in spatial],
+    )
     assert actual.is_contiguous(memory_format=memory_format)
     torch.testing.assert_close(actual, expected, atol=0.01, rtol=0.01)
     gradient = torch.randn_like(actual) * 0.01
     actual.backward(gradient)
     expected.backward(gradient)
-    for left, right in [(inputs, reference_input), *zip([layer.weight for layer in layers], weights)]:
+    for left, right in [
+        (inputs, reference_input),
+        *zip([layer.weight for layer in layers], weights),
+    ]:
         torch.testing.assert_close(left.grad, right.grad, atol=0.01, rtol=0.02)
     if bias:
-        torch.testing.assert_close(layers[-1].bias.grad, final_bias.grad, atol=0.01, rtol=0.02)
-    restored = SeparableDepthwiseConvTranspose(32, 5, stride=2, output_padding=output_padding,
-                                               spatial_dims=spatial_dims, bias=bias).cuda()
+        torch.testing.assert_close(
+            layers[-1].bias.grad, final_bias.grad, atol=0.01, rtol=0.02
+        )
+    restored = SeparableDepthwiseConvTranspose(
+        32,
+        5,
+        stride=2,
+        output_padding=output_padding,
+        spatial_dims=spatial_dims,
+        bias=bias,
+    ).cuda()
     restored.load_state_dict(module.state_dict())
     with torch.autocast("cuda", dtype=torch.float16):
-        torch.testing.assert_close(restored(inputs.detach()), actual.detach(), atol=0, rtol=0)
+        torch.testing.assert_close(
+            restored(inputs.detach()), actual.detach(), atol=0, rtol=0
+        )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16], ids=["f32", "fp16"])
@@ -241,34 +314,58 @@ def test_transposed_module_separable_fp16(spatial_dims, output_padding, bias, us
 @pytest.mark.parametrize("output_padding", [0, 1])
 def test_transposed_module_antialias(dtype, kernel_size, axis, output_padding):
     torch.manual_seed(59)
-    module = DepthwiseConvTranspose1d(32, kernel_size, axis, 2, output_padding, antialias=3).to(device=DEV, dtype=dtype)
-    inputs = torch.randn(1, 3, 4, 5, 32, device=DEV, dtype=dtype, requires_grad=True)
+    module = DepthwiseConvTranspose1d(
+        32, kernel_size, axis, 2, output_padding, antialias=3
+    ).to(device=DEV, dtype=dtype)
+    inputs = (
+        torch.randn(1, 32, 3, 4, 5, device=DEV, dtype=dtype)
+        .contiguous(memory_format=torch.channels_last_3d)
+        .requires_grad_()
+    )
     reference_input = inputs.detach().clone().requires_grad_()
     reference_weight = module.weight.detach().clone().requires_grad_()
     blurred = blur_weight_reference(reference_weight.reshape(32, kernel_size).t(), 3)
-    expected = ref_dw1d_transposed(reference_input, blurred, axis, 2, output_padding) + module.bias.detach()
+    expected = (
+        ref_dw1d_transposed(
+            reference_input.movedim(1, -1).contiguous(),
+            blurred,
+            axis,
+            2,
+            output_padding,
+        )
+        + module.bias.detach()
+    ).movedim(-1, 1)
     actual = module(inputs)
+    assert actual.is_contiguous(memory_format=torch.channels_last_3d)
     tolerance = 0.01 if dtype == torch.float16 else 1e-4
     torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
     gradient = torch.randn_like(actual) * 0.01
     actual.backward(gradient)
     expected.backward(gradient)
     for left, right in [(inputs, reference_input), (module.weight, reference_weight)]:
-        torch.testing.assert_close(left.grad, right.grad, atol=tolerance, rtol=tolerance)
+        torch.testing.assert_close(
+            left.grad, right.grad, atol=tolerance, rtol=tolerance
+        )
 
 
 def test_transposed_antialias_phase_balance():
     # A constant input must upsample to a constant interior for any learned taps.
     torch.manual_seed(61)
-    module = SeparableDepthwiseConvTranspose(32, 5, stride=2, antialias=3, bias=False).to(DEV)
+    module = SeparableDepthwiseConvTranspose(
+        32, 5, stride=2, antialias=3, bias=False
+    ).to(DEV)
     plain = SeparableDepthwiseConvTranspose(32, 5, stride=2, bias=False).to(DEV)
-    inputs = torch.ones(1, 32, 8, 8, 8, device=DEV).contiguous(memory_format=torch.channels_last_3d)
+    inputs = torch.ones(1, 32, 8, 8, 8, device=DEV).contiguous(
+        memory_format=torch.channels_last_3d
+    )
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
         interior = module(inputs)[:, :, 3:-3, 3:-3, 3:-3].float()
         plain_interior = plain(inputs)[:, :, 3:-3, 3:-3, 3:-3].float()
     spread = interior.amax(dim=(2, 3, 4)) - interior.amin(dim=(2, 3, 4))
     assert spread.abs().max() < 5e-3 * interior.abs().max()
-    assert (plain_interior.amax(dim=(2, 3, 4)) - plain_interior.amin(dim=(2, 3, 4))).min() > 1e-3
+    assert (
+        plain_interior.amax(dim=(2, 3, 4)) - plain_interior.amin(dim=(2, 3, 4))
+    ).min() > 1e-3
 
 
 def rand_nhwc(n, h, w, c, dtype=torch.float32):
@@ -294,22 +391,6 @@ def blur_weight_reference(w, antialias):
 
 
 SHAPES = [(2, 64, 64), (2, 64, 32), (2, 32, 64), (2, 128, 7), (2, 7, 128), (2, 40, 72)]
-
-EVEN_FORWARD_OPS = {
-    torch.float32: dw_1d,
-    torch.float16: dw_1d_half_pipe,
-    torch.bfloat16: dw_1d_bf16,
-}
-EVEN_TRANSPOSED_OPS = {
-    torch.float32: dw_1d_transposed,
-    torch.float16: dw_1d_transposed_half,
-    torch.bfloat16: dw_1d_transposed_bf16,
-}
-EVEN_FUSED_OPS = {
-    torch.float32: dw_1d_fused,
-    torch.float16: dw_1d_fused_half,
-    torch.bfloat16: dw_1d_fused_bf16,
-}
 EVEN_DTYPES = [torch.float32, torch.float16, torch.bfloat16]
 
 
@@ -383,7 +464,6 @@ def test_bias_forward_backward(
             x,
             weight,
             weight_h,
-            len(spatial) == 3,
             stride,
             stride_h,
             activation=activation,
@@ -393,9 +473,7 @@ def test_bias_forward_backward(
         mid = ref_dw1d(ref_x, ref_weight, 0, stride, ref_bias).to(dtype).float()
         expected = ref_dw1d(mid, ref_h, 1, stride_h, ref_bias_h)
     else:
-        got = dw_1d(
-            x, weight, axis, len(spatial) == 3, stride, activation=activation, bias=bias
-        )
+        got = dw_1d(x, weight, axis, stride, activation=activation, bias=bias)
         expected = ref_dw1d(ref_x, ref_weight, axis, stride, ref_bias)
     check_even_result(
         got, activation_reference(expected, dtype, activation), tensors, references
@@ -488,12 +566,18 @@ def test_bias_module_autocast_antialias(dtype):
     module = DepthwiseConv1d(3, 2, antialias=3, activation="silu").to(DEV)
     assert module.bias is not None and module.bias.shape == (3,)
     assert DepthwiseConv1d(3, 4, bias=False).bias is None
-    x = torch.randn(1, 3, 7, 3, device=DEV)
+    x = torch.randn(1, 3, 3, 7, device=DEV).contiguous(
+        memory_format=torch.channels_last
+    )
     with torch.autocast("cuda", dtype=dtype, enabled=dtype != torch.float32):
         got = module(x)
+    assert got.is_contiguous(memory_format=torch.channels_last)
     expected = dw_1d(
-        x.to(dtype), module.taps(dtype), activation="silu", bias=module.bias.to(dtype)
-    )
+        x.movedim(1, -1).to(dtype),
+        module.taps(dtype),
+        activation="silu",
+        bias=module.bias.to(dtype),
+    ).movedim(-1, 1)
     torch.testing.assert_close(got, expected)
     gradients = torch.autograd.grad(got.sum(), tuple(module.parameters()))
     assert all(gradient.dtype == torch.float32 for gradient in gradients)
@@ -560,11 +644,11 @@ def test_activation_forward_backward(dtype, activation, channels, kind, spatial,
         ref_h = weight_h.detach().float().requires_grad_()
         tensors.append(weight_h)
         references.append(ref_h)
-        got = dw_1d_fused(x, weight, weight_h, len(spatial) == 3, activation=activation)
+        got = dw_1d_fused(x, weight, weight_h, activation=activation)
         mid = ref_dw1d(ref_x, ref_weight, 0, 1).to(dtype).float()
         expected = ref_dw1d(mid, ref_h, 1, 1)
     else:
-        got = dw_1d(x, weight, axis, len(spatial) == 3, activation=activation)
+        got = dw_1d(x, weight, axis, activation=activation)
         expected = ref_dw1d(ref_x, ref_weight, axis, 1)
     check_even_result(
         got, activation_reference(expected, dtype, activation), tensors, references
@@ -575,18 +659,14 @@ def test_activation_forward_backward(dtype, activation, channels, kind, spatial,
 def test_activation_saved_state(activation):
     x = torch.randn(1, 3, 7, 3, device=DEV, requires_grad=True)
     weight = torch.randn(4, 3, device=DEV, requires_grad=True)
-    output, state = torch.ops.flash_depthwise.dw_1d(
-        x, weight, 0, False, 1, activation, True
-    )
+    output, state = torch.ops.flash_depthwise.dw_1d(x, weight, 0, 1, activation, True)
     assert (state is None) == (activation == 0)
     if state is not None:
         assert not state.requires_grad
         torch.testing.assert_close(state, ref_dw1d(x.detach(), weight.detach(), 0, 1))
     output.sum().backward()
     with torch.no_grad():
-        _, state = torch.ops.flash_depthwise.dw_1d(
-            x, weight, 0, False, 1, activation, False
-        )
+        _, state = torch.ops.flash_depthwise.dw_1d(x, weight, 0, 1, activation, False)
         assert state is None
 
 
@@ -641,7 +721,7 @@ def test_even_k_probe_forward_backward(k, channels, dtype, spatial, axis):
     weight = torch.randn(k, channels, device=DEV, dtype=dtype, requires_grad=True)
     ref_x = x.detach().float().requires_grad_()
     ref_weight = weight.detach().float().requires_grad_()
-    got = EVEN_FORWARD_OPS[dtype](x, weight, axis, len(spatial) == 3, 1)
+    got = dw_1d(x, weight, axis, 1)
     expected = ref_dw1d(ref_x, ref_weight, axis, 1)
     check_even_result(got, expected, [x, weight], [ref_x, ref_weight])
 
@@ -674,7 +754,7 @@ def test_even_k_probe_transposed(k, dtype, channels, use_3d):
     weight = torch.randn(k, channels, device=DEV, dtype=dtype, requires_grad=True)
     ref_x = x.detach().float().requires_grad_()
     ref_weight = weight.detach().float().requires_grad_()
-    got = EVEN_TRANSPOSED_OPS[dtype](x, weight, axis, use_3d, 1, 0)
+    got = dw_1d_transposed(x, weight, axis, 1, 0)
     expected = ref_dw1d_transposed(ref_x, ref_weight, axis, 1)
     check_even_result(got, expected, [x, weight], [ref_x, ref_weight])
 
@@ -691,7 +771,7 @@ def test_even_k_probe_fused(k, dtype, channels, use_3d):
     ref_x = x.detach().float().requires_grad_()
     ref_w = weight_w.detach().float().requires_grad_()
     ref_h = weight_h.detach().float().requires_grad_()
-    got = EVEN_FUSED_OPS[dtype](x, weight_w, weight_h, use_3d, 1, 1)
+    got = dw_1d_fused(x, weight_w, weight_h, 1, 1)
     mid = ref_dw1d(ref_x, ref_w, 0, 1)
     expected = ref_dw1d(mid.to(dtype).float(), ref_h, 1, 1)
     check_even_result(got, expected, [x, weight_w, weight_h], [ref_x, ref_w, ref_h])
@@ -712,10 +792,12 @@ def test_even_k_probe_alignment():
 
 @pytest.mark.parametrize("dtype", EVEN_DTYPES, ids=["f32", "fp16", "bf16"])
 def test_even_k_probe_module(dtype):
-    x = torch.randn(1, 3, 7, 3, device=DEV, dtype=dtype)
+    x = torch.randn(1, 3, 3, 7, device=DEV, dtype=dtype).contiguous(
+        memory_format=torch.channels_last
+    )
     module = DepthwiseConv1d(3, 2, antialias=3, bias=False).to(device=DEV, dtype=dtype)
     torch.testing.assert_close(
-        module(x), EVEN_FORWARD_OPS[dtype](x, module.taps(dtype))
+        module(x), dw_1d(x.movedim(1, -1), module.taps(dtype)).movedim(-1, 1)
     )
 
 
@@ -725,12 +807,11 @@ def test_even_k_probe_module(dtype):
 @pytest.mark.parametrize("stride", [2, 3, 4], ids=["s2", "s3", "s4"])
 @pytest.mark.parametrize("spatial,axis", [((3, 7), 0), ((3, 7), 1), ((3, 5, 7), 2)])
 def test_even_k_strided(k, dtype, channels, stride, spatial, axis):
-    use_3d = len(spatial) == 3
     x = torch.randn(1, *spatial, channels, device=DEV, dtype=dtype, requires_grad=True)
     weight = torch.randn(k, channels, device=DEV, dtype=dtype, requires_grad=True)
     ref_x = x.detach().float().requires_grad_()
     ref_weight = weight.detach().float().requires_grad_()
-    got = EVEN_FORWARD_OPS[dtype](x, weight, axis, use_3d, stride)
+    got = dw_1d(x, weight, axis, stride)
     expected = ref_dw1d(ref_x, ref_weight, axis, stride)
     check_even_result(got, expected, [x, weight], [ref_x, ref_weight])
     for output_padding in range(stride):
@@ -738,9 +819,7 @@ def test_even_k_strided(k, dtype, channels, stride, spatial, axis):
         taps = weight.detach().clone().requires_grad_()
         ref_small = small.detach().float().requires_grad_()
         ref_taps = taps.detach().float().requires_grad_()
-        up = EVEN_TRANSPOSED_OPS[dtype](
-            small, taps, axis, use_3d, stride, output_padding
-        )
+        up = dw_1d_transposed(small, taps, axis, stride, output_padding)
         ref_up = ref_dw1d_transposed(ref_small, ref_taps, axis, stride, output_padding)
         check_even_result(up, ref_up, [small, taps], [ref_small, ref_taps])
         if dtype == torch.float32 and up.shape == x.shape:
@@ -765,7 +844,7 @@ def test_even_k_strided_fused(k, dtype, channels, stride, use_3d):
     ref_x = x.detach().float().requires_grad_()
     ref_w = weight_w.detach().float().requires_grad_()
     ref_h = weight_h.detach().float().requires_grad_()
-    got = EVEN_FUSED_OPS[dtype](x, weight_w, weight_h, use_3d, stride, stride)
+    got = dw_1d_fused(x, weight_w, weight_h, stride, stride)
     mid = ref_dw1d(ref_x, ref_w, 0, stride)
     expected = ref_dw1d(mid.to(dtype).float(), ref_h, 1, stride)
     check_even_result(got, expected, [x, weight_w, weight_h], [ref_x, ref_w, ref_h])
@@ -879,9 +958,9 @@ def test_depthwise_antialias_matches_blur_reference(stride):
 
     mod = DepthwiseConv1d(c, k, axis=0, stride=stride, antialias=3, bias=False).to(DEV)
     mod.weight.data.copy_(wt.t().unsqueeze(1))
-    got = mod(x)
+    got = mod(x.movedim(-1, 1))
 
-    exp = dw_1d(x, blur_weight_reference(wt, 3), 0, False, stride)
+    exp = dw_1d(x, blur_weight_reference(wt, 3), 0, stride).movedim(-1, 1)
     assert got.shape == exp.shape
     assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4), (got - exp).abs().max()
 
@@ -894,7 +973,7 @@ def test_forward_nonsquare_strided(shape, axis, stride):
     c, k = 64, 9
     x = rand_nhwc(n, h, w, c)
     wt = torch.randn(k, c, device=DEV)
-    got = dw_1d(x, wt, axis, False, stride)
+    got = dw_1d(x, wt, axis, stride)
     exp = ref_dw1d(x, wt, axis, stride)
     assert got.shape == exp.shape, f"{got.shape} vs {exp.shape}"
     assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4), (got - exp).abs().max()
@@ -907,7 +986,7 @@ def test_forward_c3(shape, axis, stride):
     n, h, w = shape
     x = rand_nhwc(n, h, w, 3)
     wt = torch.randn(9, 3, device=DEV)
-    got = dw_1d(x, wt, axis, False, stride)
+    got = dw_1d(x, wt, axis, stride)
     exp = ref_dw1d(x, wt, axis, stride)
     assert got.shape == exp.shape
     assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4), (got - exp).abs().max()
@@ -917,7 +996,7 @@ def test_forward_c3(shape, axis, stride):
 def test_forward_c3_depth(stride):
     x = torch.randn(1, 7, 5, 9, 3, device=DEV)
     wt = torch.randn(9, 3, device=DEV)
-    got = dw_1d(x, wt, 2, True, stride)
+    got = dw_1d(x, wt, 2, stride)
     exp = (
         F.conv3d(
             x.permute(0, 4, 1, 2, 3).contiguous(),
@@ -936,7 +1015,7 @@ def test_forward_c3_depth(stride):
 def test_forward_c32_regression():
     x = rand_nhwc(2, 31, 35, 32)
     wt = torch.randn(9, 32, device=DEV)
-    got = dw_1d(x, wt, 0, False, 2)
+    got = dw_1d(x, wt, 0, 2)
     exp = ref_dw1d(x, wt, 0, 2)
     assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4), (got - exp).abs().max()
 
@@ -957,7 +1036,7 @@ def test_forward_half_nonsquare(shape, axis, stride):
     c, k = 64, 9
     x = rand_nhwc(n, h, w, c, torch.float16)
     wt = torch.randn(k, c, device=DEV, dtype=torch.float16)
-    got = dw_1d_half_pipe(x, wt, axis, False, stride).float()
+    got = dw_1d(x, wt, axis, stride).float()
     exp = ref_dw1d(x.float(), wt.float(), axis, stride)
     assert got.shape == exp.shape
     assert (got - exp).abs().max() / exp.abs().max() < 5e-2
@@ -970,8 +1049,7 @@ def test_forward_half_nonsquare(shape, axis, stride):
 def test_forward_c3_16bit(dtype, k, stride, axis):
     x = rand_nhwc(2, 21, 15, 3, dtype)
     wt = torch.randn(k, 3, device=DEV, dtype=dtype)
-    op = dw_1d_half_pipe if dtype == torch.float16 else dw_1d_bf16
-    got = op(x, wt, axis, False, stride)
+    got = dw_1d(x, wt, axis, stride)
     exp = ref_dw1d(x.float(), wt.float(), axis, stride)
     assert got.shape == exp.shape and got.dtype == dtype
     assert (got.float() - exp).abs().max() / exp.abs().max() < 5e-2
@@ -981,8 +1059,7 @@ def test_forward_c3_16bit(dtype, k, stride, axis):
 def test_forward_c3_16bit_depth(dtype):
     x = torch.randn(1, 7, 5, 9, 3, device=DEV, dtype=dtype)
     wt = torch.randn(63, 3, device=DEV, dtype=dtype)
-    op = dw_1d_half_pipe if dtype == torch.float16 else dw_1d_bf16
-    got = op(x, wt, 2, True, 2)
+    got = dw_1d(x, wt, 2, 2)
     exp = (
         F.conv3d(
             x.float().permute(0, 4, 1, 2, 3).contiguous(),
@@ -1002,8 +1079,7 @@ def test_forward_c3_16bit_depth(dtype):
 def test_forward_c32_16bit_regression(dtype):
     x = rand_nhwc(2, 21, 15, 32, dtype)
     wt = torch.randn(63, 32, device=DEV, dtype=dtype)
-    op = dw_1d_half_pipe if dtype == torch.float16 else dw_1d_bf16
-    got = op(x, wt, 1, False, 2)
+    got = dw_1d(x, wt, 1, 2)
     exp = ref_dw1d(x.float(), wt.float(), 1, 2)
     assert got.shape == exp.shape and got.dtype == dtype
     assert (got.float() - exp).abs().max() / exp.abs().max() < 5e-2
@@ -1018,9 +1094,9 @@ def test_fused_matches_chained(shape, sw, sh):
     x = rand_nhwc(n, h, w, c)
     w_w = torch.randn(k, c, device=DEV)
     w_h = torch.randn(k, c, device=DEV)
-    got = dw_1d_fused(x, w_w, w_h, False, sw, sh)
-    mid = dw_1d(x, w_w, 0, False, sw)
-    exp = dw_1d(mid, w_h, 1, False, sh)
+    got = dw_1d_fused(x, w_w, w_h, sw, sh)
+    mid = dw_1d(x, w_w, 0, sw)
+    exp = dw_1d(mid, w_h, 1, sh)
     assert got.shape == exp.shape, f"{got.shape} vs {exp.shape}"
     assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4), (got - exp).abs().max()
 
@@ -1031,7 +1107,7 @@ def test_fused_shape(sw, sh):
     x = rand_nhwc(n, h, w, c)
     w_w = torch.randn(k, c, device=DEV)
     w_h = torch.randn(k, c, device=DEV)
-    out = dw_1d_fused(x, w_w, w_h, False, sw, sh)
+    out = dw_1d_fused(x, w_w, w_h, sw, sh)
     assert out.shape == (n, (h - 1) // sh + 1, (w - 1) // sw + 1, c)
 
 
@@ -1084,28 +1160,14 @@ def test_fused_c3(dtype, k, sw, sh, use_3d):
     )
     w_w = torch.randn(k, 3, device=DEV, dtype=dtype)
     w_h = torch.randn(k, 3, device=DEV, dtype=dtype)
-    fused = (
-        dw_1d_fused
-        if dtype == torch.float32
-        else dw_1d_fused_bf16
-        if dtype == torch.bfloat16
-        else dw_1d_fused_half
-    )
-    forward = (
-        dw_1d
-        if dtype == torch.float32
-        else dw_1d_bf16
-        if dtype == torch.bfloat16
-        else dw_1d_half_pipe
-    )
 
     xa, wwa, wha = (t.clone().requires_grad_() for t in (x, w_w, w_h))
-    got = fused(xa, wwa, wha, use_3d, sw, sh)
+    got = dw_1d_fused(xa, wwa, wha, sw, sh)
     grad = torch.randn_like(got)
     got.backward(grad)
 
     xb, wwb, whb = (t.clone().requires_grad_() for t in (x, w_w, w_h))
-    exp = forward(forward(xb, wwb, 0, use_3d, sw), whb, 1, use_3d, sh)
+    exp = dw_1d(dw_1d(xb, wwb, 0, sw), whb, 1, sh)
     exp.backward(grad)
     tol = 1e-3 if dtype == torch.float32 else 5e-2
     assert got.shape == exp.shape and got.dtype == dtype
@@ -1128,27 +1190,13 @@ def test_fused_c3_slab_tail(dtype):
     x = rand_nhwc(35, 5, 7, 3, dtype)
     w_w = torch.randn(9, 3, device=DEV, dtype=dtype)
     w_h = torch.randn(9, 3, device=DEV, dtype=dtype)
-    fused = (
-        dw_1d_fused
-        if dtype == torch.float32
-        else dw_1d_fused_bf16
-        if dtype == torch.bfloat16
-        else dw_1d_fused_half
-    )
-    forward = (
-        dw_1d
-        if dtype == torch.float32
-        else dw_1d_bf16
-        if dtype == torch.bfloat16
-        else dw_1d_half_pipe
-    )
 
     xa, wwa, wha = (t.clone().requires_grad_() for t in (x, w_w, w_h))
-    got = fused(xa, wwa, wha, False, 2, 2)
+    got = dw_1d_fused(xa, wwa, wha, 2, 2)
     grad = torch.randn_like(got)
     got.backward(grad)
     xb, wwb, whb = (t.clone().requires_grad_() for t in (x, w_w, w_h))
-    exp = forward(forward(xb, wwb, 0, False, 2), whb, 1, False, 2)
+    exp = dw_1d(dw_1d(xb, wwb, 0, 2), whb, 1, 2)
     exp.backward(grad)
 
     tol = 1e-3 if dtype == torch.float32 else 5e-2
@@ -1171,24 +1219,10 @@ def test_fused_c3_slab_tail(dtype):
 def test_unsupported_small_channels(dtype, channels):
     x = rand_nhwc(1, 5, 7, channels, dtype)
     wt = torch.randn(9, channels, device=DEV, dtype=dtype)
-    forward = (
-        dw_1d
-        if dtype == torch.float32
-        else dw_1d_bf16
-        if dtype == torch.bfloat16
-        else dw_1d_half_pipe
-    )
-    fused = (
-        dw_1d_fused
-        if dtype == torch.float32
-        else dw_1d_fused_bf16
-        if dtype == torch.bfloat16
-        else dw_1d_fused_half
-    )
     with pytest.raises(RuntimeError, match="C must be 3 or"):
-        forward(x, wt, 0, False, 2)
+        dw_1d(x, wt, 0, 2)
     with pytest.raises(RuntimeError, match="C must be 3 or"):
-        fused(x, wt, wt, False, 2, 2)
+        dw_1d_fused(x, wt, wt, 2, 2)
 
 
 @pytest.mark.parametrize("shape", [(2, 64, 32), (2, 40, 72)])
@@ -1202,7 +1236,7 @@ def test_backward_nonsquare(shape, axis, stride):
     wt = torch.randn(k, c, device=DEV)
 
     xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-    dw_1d(xa, wa, axis, False, stride).sum().backward()
+    dw_1d(xa, wa, axis, stride).sum().backward()
 
     xb, wb = x.clone().requires_grad_(), wt.clone().requires_grad_()
     ref_dw1d(xb, wb, axis, stride).sum().backward()
@@ -1221,7 +1255,7 @@ def test_backward_c3(k, stride, axis):
     x = rand_nhwc(2, 21, 15, 3)
     wt = torch.randn(k, 3, device=DEV)
     xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-    out = dw_1d(xa, wa, axis, False, stride)
+    out = dw_1d(xa, wa, axis, stride)
     grad = torch.randn_like(out)
     out.backward(grad)
 
@@ -1238,7 +1272,7 @@ def test_backward_c3_depth(k):
     x = torch.randn(1, 7, 5, 9, 3, device=DEV)
     wt = torch.randn(k, 3, device=DEV)
     xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-    out = dw_1d(xa, wa, 2, True, 2)
+    out = dw_1d(xa, wa, 2, 2)
     grad = torch.randn_like(out)
     out.backward(grad)
 
@@ -1265,7 +1299,7 @@ def test_backward_transposed_c32_regression():
     x = rand_nhwc(2, 21, 15, 32)
     wt = torch.randn(9, 32, device=DEV)
     xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-    dw_1d(xa, wa, 1, False, 2).sum().backward()
+    dw_1d(xa, wa, 1, 2).sum().backward()
     xb, wb = x.clone().requires_grad_(), wt.clone().requires_grad_()
     ref_dw1d(xb, wb, 1, 2).sum().backward()
     assert xa.grad is not None and xb.grad is not None
@@ -1273,7 +1307,7 @@ def test_backward_transposed_c32_regression():
     assert torch.allclose(xa.grad, xb.grad, rtol=1e-3, atol=1e-3)
     assert (wa.grad - wb.grad).abs().max() / wb.grad.abs().max() < 1e-3
 
-    got = dw_1d_transposed(x, wt, 0, False, 2, 1)
+    got = dw_1d_transposed(x, wt, 0, 2, 1)
     with torch.backends.cudnn.flags(enabled=False):
         exp = ref_dw1d_transposed(x, wt, 0, 2, 1)
     assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4)
@@ -1287,10 +1321,10 @@ def test_fused_backward_matches_chained(sw, sh):
     w_h = torch.randn(k, c, device=DEV)
 
     xa, wwa, wha = (t.clone().requires_grad_() for t in (x, w_w, w_h))
-    dw_1d_fused(xa, wwa, wha, False, sw, sh).sum().backward()
+    dw_1d_fused(xa, wwa, wha, sw, sh).sum().backward()
 
     xb, wwb, whb = (t.clone().requires_grad_() for t in (x, w_w, w_h))
-    dw_1d(dw_1d(xb, wwb, 0, False, sw), whb, 1, False, sh).sum().backward()
+    dw_1d(dw_1d(xb, wwb, 0, sw), whb, 1, sh).sum().backward()
 
     for got, exp, name in (
         (xa.grad, xb.grad, "dx"),
@@ -1306,7 +1340,7 @@ def test_3d_noncubic():
     wt = torch.randn(k, c, device=DEV)
     for axis, dim in ((0, 3), (1, 2), (2, 1)):
         for stride in (1, 2):
-            out = dw_1d(x, wt, axis, True, stride)
+            out = dw_1d(x, wt, axis, stride)
             expect = list(x.shape)
             expect[dim] = (expect[dim] - 1) // stride + 1
             assert list(out.shape) == expect, (axis, stride, out.shape, expect)
@@ -1317,9 +1351,9 @@ def test_composed_strided_stack_shape():
     n, h, w, c, k = 2, 64, 64, 64, 9
     x = rand_nhwc(n, h, w, c)
     wt = torch.randn(k, c, device=DEV)
-    y = dw_1d(x, wt, 0, False, 2)  # W: 64 -> 32   (tensor is now non-square)
+    y = dw_1d(x, wt, 0, 2)  # W: 64 -> 32   (tensor is now non-square)
     assert y.shape == (n, 64, 32, c)
-    y = dw_1d(y, wt, 1, False, 2)  # H: 64 -> 32
+    y = dw_1d(y, wt, 1, 2)  # H: 64 -> 32
     assert y.shape == (n, 32, 32, c)
 
 
@@ -1335,7 +1369,7 @@ def test_transposed_matches_conv_transpose(shape, axis, stride):
     x = rand_nhwc(n, h, w, c)
     wt = torch.randn(k, c, device=DEV)
     for output_padding in range(stride):
-        got = dw_1d_transposed(x, wt, axis, False, stride, output_padding)
+        got = dw_1d_transposed(x, wt, axis, stride, output_padding)
         exp = ref_dw1d_transposed(x, wt, axis, stride, output_padding)
         assert got.shape == exp.shape, f"{got.shape} vs {exp.shape}"
         assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4), (
@@ -1352,7 +1386,7 @@ def test_transposed_shape(axis, stride):
     wt = torch.randn(k, c, device=DEV)
     working_dim = 2 - axis
     for output_padding in range(stride):
-        out = dw_1d_transposed(x, wt, axis, False, stride, output_padding)
+        out = dw_1d_transposed(x, wt, axis, stride, output_padding)
         expect = list(x.shape)
         expect[working_dim] = (expect[working_dim] - 1) * stride + 1 + output_padding
         assert list(out.shape) == expect
@@ -1364,7 +1398,7 @@ def test_transposed_half(axis, stride):
     n, h, w, c, k = 2, 64, 32, 64, 9
     x = rand_nhwc(n, h, w, c, torch.float16)
     wt = torch.randn(k, c, device=DEV, dtype=torch.float16)
-    got = dw_1d_transposed_half(x, wt, axis, False, stride).float()
+    got = dw_1d_transposed(x, wt, axis, stride).float()
     exp = ref_dw1d_transposed(x.float(), wt.float(), axis, stride)
     assert got.shape == exp.shape
     assert (got - exp).abs().max() / exp.abs().max() < 5e-2
@@ -1382,7 +1416,7 @@ def test_transposed_backward(shape, axis, stride):
     output_padding = stride - 1
 
     xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-    out_a = dw_1d_transposed(xa, wa, axis, False, stride, output_padding)
+    out_a = dw_1d_transposed(xa, wa, axis, stride, output_padding)
     # A random upstream grad, not ones: a constant grad hides sign/offset errors in dW.
     g = torch.randn_like(out_a)
     (out_a * g).sum().backward()
@@ -1406,7 +1440,7 @@ def test_transposed_c3(k, stride, axis):
     wt = torch.randn(k, 3, device=DEV)
     for output_padding in range(stride):
         xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-        got = dw_1d_transposed(xa, wa, axis, False, stride, output_padding)
+        got = dw_1d_transposed(xa, wa, axis, stride, output_padding)
         grad = torch.randn_like(got)
         got.backward(grad)
 
@@ -1427,7 +1461,7 @@ def test_transposed_c3_depth(k):
     x = torch.randn(1, 5, 7, 9, 3, device=DEV)
     wt = torch.randn(k, 3, device=DEV)
     xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-    got = dw_1d_transposed(xa, wa, 2, True, 2, 1)
+    got = dw_1d_transposed(xa, wa, 2, 2, 1)
     grad = torch.randn_like(got)
     got.backward(grad)
 
@@ -1468,12 +1502,12 @@ def test_transposed_inverts_strided_forward_shape(stride, axis):
     working_dim = 2 - axis
     d = x.shape[working_dim]
 
-    down = dw_1d(x, wt, axis, False, stride)
+    down = dw_1d(x, wt, axis, stride)
     d_small = down.shape[working_dim]
     output_padding = d - ((d_small - 1) * stride + 1)
     assert 0 <= output_padding < stride
 
-    up = dw_1d_transposed(down, wt, axis, False, stride, output_padding)
+    up = dw_1d_transposed(down, wt, axis, stride, output_padding)
     assert up.shape == x.shape
 
 
@@ -1482,7 +1516,7 @@ def test_transposed_rejects_output_padding_ge_stride():
     x = rand_nhwc(n, h, w, c)
     wt = torch.randn(k, c, device=DEV)
     with pytest.raises(Exception):
-        dw_1d_transposed(x, wt, 0, False, 2, 2)
+        dw_1d_transposed(x, wt, 0, 2, 2)
 
 
 def test_transposed_3d_noncubic():
@@ -1491,7 +1525,7 @@ def test_transposed_3d_noncubic():
     wt = torch.randn(k, c, device=DEV)
     for axis, dim in ((0, 3), (1, 2), (2, 1)):
         for stride in (1, 2):
-            out = dw_1d_transposed(x, wt, axis, True, stride)
+            out = dw_1d_transposed(x, wt, axis, stride)
             expect = list(x.shape)
             expect[dim] = (expect[dim] - 1) * stride + 1
             assert list(out.shape) == expect, (axis, stride, out.shape, expect)
@@ -1514,9 +1548,8 @@ def _rel(got, exp):
 def test_backward_c3_16bit(dtype, k, stride, axis):
     x = rand_nhwc(2, 21, 15, 3, dtype)
     wt = torch.randn(k, 3, device=DEV, dtype=dtype)
-    op = dw_1d_half_pipe if dtype == torch.float16 else dw_1d_bf16
     xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-    out = op(xa, wa, axis, False, stride)
+    out = dw_1d(xa, wa, axis, stride)
     grad = torch.randn_like(out)
     out.backward(grad)
 
@@ -1533,9 +1566,8 @@ def test_backward_c3_16bit(dtype, k, stride, axis):
 def test_backward_c3_16bit_depth(dtype):
     x = torch.randn(1, 7, 5, 9, 3, device=DEV, dtype=dtype)
     wt = torch.randn(63, 3, device=DEV, dtype=dtype)
-    op = dw_1d_half_pipe if dtype == torch.float16 else dw_1d_bf16
     xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-    out = op(xa, wa, 2, True, 2)
+    out = dw_1d(xa, wa, 2, 2)
     grad = torch.randn_like(out)
     out.backward(grad)
 
@@ -1566,10 +1598,9 @@ def test_backward_c3_16bit_depth(dtype):
 def test_transposed_c3_16bit(dtype, k, stride, axis):
     x = rand_nhwc(2, 11, 13, 3, dtype)
     wt = torch.randn(k, 3, device=DEV, dtype=dtype)
-    op = dw_1d_transposed_half if dtype == torch.float16 else dw_1d_transposed_bf16
     for output_padding in range(stride):
         xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-        got = op(xa, wa, axis, False, stride, output_padding)
+        got = dw_1d_transposed(xa, wa, axis, stride, output_padding)
         grad = torch.randn_like(got)
         got.backward(grad)
 
@@ -1589,9 +1620,8 @@ def test_transposed_c3_16bit(dtype, k, stride, axis):
 def test_transposed_c3_16bit_depth(dtype):
     x = torch.randn(1, 5, 7, 9, 3, device=DEV, dtype=dtype)
     wt = torch.randn(63, 3, device=DEV, dtype=dtype)
-    op = dw_1d_transposed_half if dtype == torch.float16 else dw_1d_transposed_bf16
     xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-    got = op(xa, wa, 2, True, 2, 1)
+    got = dw_1d_transposed(xa, wa, 2, 2, 1)
     grad = torch.randn_like(got)
     got.backward(grad)
 
@@ -1622,17 +1652,13 @@ def test_transposed_c3_16bit_depth(dtype):
 def test_backward_transposed_c32_16bit_regression(dtype):
     x = rand_nhwc(2, 11, 13, 32, dtype)
     wt = torch.randn(63, 32, device=DEV, dtype=dtype)
-    forward = dw_1d_half_pipe if dtype == torch.float16 else dw_1d_bf16
-    transposed = (
-        dw_1d_transposed_half if dtype == torch.float16 else dw_1d_transposed_bf16
-    )
     for op, ref_op in (
         (
-            lambda input, weight: forward(input, weight, 1, False, 2),
+            lambda input, weight: dw_1d(input, weight, 1, 2),
             lambda input, weight: ref_dw1d(input, weight, 1, 2),
         ),
         (
-            lambda input, weight: transposed(input, weight, 0, False, 2, 1),
+            lambda input, weight: dw_1d_transposed(input, weight, 0, 2, 1),
             lambda input, weight: ref_dw1d_transposed(input, weight, 0, 2, 1),
         ),
     ):
@@ -1660,7 +1686,7 @@ def test_forward_bf16_nonsquare(shape, axis, stride, k):
     c = 64
     x = rand_nhwc(n, h, w, c, torch.bfloat16)
     wt = torch.randn(k, c, device=DEV, dtype=torch.bfloat16)
-    got = dw_1d_bf16(x, wt, axis, False, stride)
+    got = dw_1d(x, wt, axis, stride)
     assert got.dtype == torch.bfloat16
     exp = ref_dw1d(x.float(), wt.float(), axis, stride)
     assert got.shape == exp.shape
@@ -1678,7 +1704,7 @@ def test_backward_bf16(shape, axis, stride, k):
     wt = torch.randn(k, c, device=DEV, dtype=torch.bfloat16)
 
     xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-    out = dw_1d_bf16(xa, wa, axis, False, stride)
+    out = dw_1d(xa, wa, axis, stride)
     g = torch.randn_like(out)
     (out * g).sum().backward()
 
@@ -1698,8 +1724,8 @@ def test_fused_bf16_matches_chained(shape, sw, sh):
     x = rand_nhwc(n, h, w, c, torch.bfloat16)
     w_w = torch.randn(k, c, device=DEV, dtype=torch.bfloat16)
     w_h = torch.randn(k, c, device=DEV, dtype=torch.bfloat16)
-    got = dw_1d_fused_bf16(x, w_w, w_h, False, sw, sh)
-    exp = dw_1d_bf16(dw_1d_bf16(x, w_w, 0, False, sw), w_h, 1, False, sh)
+    got = dw_1d_fused(x, w_w, w_h, sw, sh)
+    exp = dw_1d(dw_1d(x, w_w, 0, sw), w_h, 1, sh)
     assert got.shape == exp.shape
     # same two kernels through a bf16 intermediate -> identical
     assert torch.equal(got, exp)
@@ -1713,7 +1739,7 @@ def test_fused_backward_bf16(sw, sh):
     w_h = torch.randn(k, c, device=DEV, dtype=torch.bfloat16)
 
     xa, wwa, wha = (t.clone().requires_grad_() for t in (x, w_w, w_h))
-    out = dw_1d_fused_bf16(xa, wwa, wha, False, sw, sh)
+    out = dw_1d_fused(xa, wwa, wha, sw, sh)
     g = torch.randn_like(out)
     (out * g).sum().backward()
 
@@ -1739,7 +1765,7 @@ def test_transposed_bf16(axis, stride):
     output_padding = stride - 1
 
     xa, wa = x.clone().requires_grad_(), wt.clone().requires_grad_()
-    out = dw_1d_transposed_bf16(xa, wa, axis, False, stride, output_padding)
+    out = dw_1d_transposed(xa, wa, axis, stride, output_padding)
     g = torch.randn_like(out)
     (out * g).sum().backward()
 
@@ -1758,7 +1784,8 @@ def test_module_autocast_bf16():
     mod = DepthwiseConv1d(c, k, axis=0, bias=False).to(DEV)
     x = rand_nhwc(n, h, w, c)
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        got = mod(x)
+        got = mod(x.movedim(-1, 1))
     assert got.dtype == torch.bfloat16
-    exp = dw_1d(x, mod.taps(torch.float32), 0, False, 1)
+    assert got.is_contiguous(memory_format=torch.channels_last)
+    exp = dw_1d(x, mod.taps(torch.float32), 0, 1).movedim(-1, 1)
     assert _rel(got, exp) < BF16_TOL

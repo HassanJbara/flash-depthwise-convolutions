@@ -1,16 +1,15 @@
 from __future__ import annotations
 
-import pathlib
 from typing import Literal
 
 import torch
 
-pkg_dir = pathlib.Path(__file__).resolve().parent
-so_path = next(pkg_dir.glob("_C*.so"))
-torch.ops.load_library(str(so_path))
+from ._registration import ensure_registered
+
+ensure_registered()
 
 
-def _activation_code(activation):
+def _activation_code(activation: Literal["relu", "silu", "none"] | None) -> int:
     if activation is None or activation == "none":
         return 0
     if activation == "relu":
@@ -20,7 +19,14 @@ def _activation_code(activation):
     raise ValueError("activation must be None, 'relu', or 'silu'")
 
 
-def _dtype_op(x, names):
+def _check_spatial_ndim(x: torch.Tensor) -> None:
+    if x.ndim not in (4, 5):
+        raise ValueError(
+            f"Expected 4D (N, H, W, C) or 5D (N, D, H, W, C) tensor, got {x.ndim}D"
+        )
+
+
+def _dtype_op(x: torch.Tensor, names: tuple[str, str, str]):
     if x.dtype == torch.float32:
         name = names[0]
     elif x.dtype == torch.float16:
@@ -29,10 +35,14 @@ def _dtype_op(x, names):
         name = names[2]
     else:
         raise TypeError(f"Unsupported input dtype {x.dtype}")
+    if not hasattr(torch.ops.flash_depthwise, name):
+        raise RuntimeError(
+            f"Operation '{name}' for dtype {x.dtype} is not included in this build"
+        )
     return getattr(torch.ops.flash_depthwise, name)
 
 
-def _convolve(op, tensors, args, activation, biases=()):
+def _convolve(op, tensors, args, activation: int, biases=()):
     save = torch.is_grad_enabled() and any(
         tensor is not None and tensor.requires_grad for tensor in (*tensors, *biases)
     )
@@ -44,17 +54,18 @@ def dw_1d(
     x: torch.Tensor,
     w: torch.Tensor,
     axis: Literal[0, 1, 2] = 0,
-    use_3d: bool = False,
     stride: int = 1,
     activation: Literal["relu", "silu"] | None = None,
     *,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """`x`: NHWC or NDHWC, `w`: (K, C), `axis`: 0=W, 1=H, 2=D."""
+    _check_spatial_ndim(x)
     mode = _activation_code(activation)
     return _convolve(
         _dtype_op(x, ("dw_1d", "dw_1d_half_pipe", "dw_1d_bf16")),
         (x, w),
-        (axis, use_3d, stride),
+        (axis, stride),
         mode,
         (bias,),
     )
@@ -67,9 +78,9 @@ def dw_1d_causal(
     *,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Causal depthwise convolution on contiguous (N, L, C) input."""
+    """`x`: (N, L, C), `w`: (K, C)."""
     if x.ndim != 3:
-        raise ValueError("Expected x to have shape (N, L, C)")
+        raise ValueError(f"Expected x to have shape (N, L, C), got {x.ndim}D")
     mode = _activation_code(activation)
     op = _dtype_op(x, ("dw_1d_causal", "dw_1d_causal_half", "dw_1d_causal_bf16"))
     return _convolve(op, (x.unsqueeze(1), w), (), mode, (bias,)).squeeze(1)
@@ -79,7 +90,6 @@ def dw_1d_fused(
     x: torch.Tensor,
     w_w: torch.Tensor,
     w_h: torch.Tensor,
-    use_3d: bool = False,
     stride_w: int = 1,
     stride_h: int = 1,
     activation: Literal["relu", "silu"] | None = None,
@@ -87,43 +97,15 @@ def dw_1d_fused(
     bias_w: torch.Tensor | None = None,
     bias_h: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """Fused W-then-H pass on NHWC/NDHWC; activation applies after H only."""
+    _check_spatial_ndim(x)
     mode = _activation_code(activation)
     return _convolve(
         _dtype_op(x, ("dw_1d_fused", "dw_1d_fused_half", "dw_1d_fused_bf16")),
         (x, w_w, w_h),
-        (use_3d, stride_w, stride_h),
+        (stride_w, stride_h),
         mode,
         (bias_w, bias_h),
-    )
-
-
-def dw_1d_half_pipe(
-    x: torch.Tensor,
-    w: torch.Tensor,
-    axis: Literal[0, 1, 2] = 0,
-    use_3d: bool = False,
-    stride: int = 1,
-    activation: Literal["relu", "silu"] | None = None,
-    *,
-    bias: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return dw_1d(x, w, axis, use_3d, stride, activation, bias=bias)
-
-
-def dw_1d_fused_half(
-    x: torch.Tensor,
-    w_w: torch.Tensor,
-    w_h: torch.Tensor,
-    use_3d: bool = False,
-    stride_w: int = 1,
-    stride_h: int = 1,
-    activation: Literal["relu", "silu"] | None = None,
-    *,
-    bias_w: torch.Tensor | None = None,
-    bias_h: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return dw_1d_fused(
-        x, w_w, w_h, use_3d, stride_w, stride_h, activation, bias_w=bias_w, bias_h=bias_h
     )
 
 
@@ -131,74 +113,14 @@ def dw_1d_transposed(
     x: torch.Tensor,
     w: torch.Tensor,
     axis: Literal[0, 1, 2] = 0,
-    use_3d: bool = False,
     stride: int = 1,
     output_padding: int = 0,
 ) -> torch.Tensor:
-    """Transposed (upsampling) 1D depthwise conv along one spatial axis.
-
-    Working-axis extent goes D -> (D - 1) * stride + 1 + output_padding, matching
-    F.conv_transpose*d with padding = K // 2 for odd K. For even K it is the adjoint
-    of forward's asymmetric zero padding, with left = (K - 1) // 2.
-    output_padding must be in
-    [0, stride): it selects among the `stride` extents that all decimate back to D.
+    """Working-axis extent goes D -> (D - 1) * stride + 1 + output_padding (output_padding in [0, stride)).
+    Matches F.conv_transpose*d with padding=K//2 for odd K; adjoint of left=(K-1)//2 for even K.
     """
-    return torch.ops.flash_depthwise.dw_1d_transposed(
-        x, w, axis, use_3d, stride, output_padding
+    _check_spatial_ndim(x)
+    op = _dtype_op(
+        x, ("dw_1d_transposed", "dw_1d_transposed_half", "dw_1d_transposed_bf16")
     )
-
-
-def dw_1d_transposed_half(
-    x: torch.Tensor,
-    w: torch.Tensor,
-    axis: Literal[0, 1, 2] = 0,
-    use_3d: bool = False,
-    stride: int = 1,
-    output_padding: int = 0,
-) -> torch.Tensor:
-    return torch.ops.flash_depthwise.dw_1d_transposed_half(
-        x, w, axis, use_3d, stride, output_padding
-    )
-
-
-def dw_1d_bf16(
-    x: torch.Tensor,
-    w: torch.Tensor,
-    axis: Literal[0, 1, 2] = 0,
-    use_3d: bool = False,
-    stride: int = 1,
-    activation: Literal["relu", "silu"] | None = None,
-    *,
-    bias: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return dw_1d(x, w, axis, use_3d, stride, activation, bias=bias)
-
-
-def dw_1d_fused_bf16(
-    x: torch.Tensor,
-    w_w: torch.Tensor,
-    w_h: torch.Tensor,
-    use_3d: bool = False,
-    stride_w: int = 1,
-    stride_h: int = 1,
-    activation: Literal["relu", "silu"] | None = None,
-    *,
-    bias_w: torch.Tensor | None = None,
-    bias_h: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return dw_1d_fused(
-        x, w_w, w_h, use_3d, stride_w, stride_h, activation, bias_w=bias_w, bias_h=bias_h
-    )
-
-
-def dw_1d_transposed_bf16(
-    x: torch.Tensor,
-    w: torch.Tensor,
-    axis: Literal[0, 1, 2] = 0,
-    use_3d: bool = False,
-    stride: int = 1,
-    output_padding: int = 0,
-) -> torch.Tensor:
-    return torch.ops.flash_depthwise.dw_1d_transposed_bf16(
-        x, w, axis, use_3d, stride, output_padding
-    )
+    return op(x, w, axis, stride, output_padding)

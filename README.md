@@ -11,15 +11,15 @@ channels = 32
 kernel = 3
 stride = 1
 
-dw = DepthwiseConv1d(channels=channels,  kernel_size=kernel, stride=stride)
+dw = DepthwiseConv1d(channels=channels, kernel_size=kernel, stride=stride).cuda()
 
-dw_torch = nn.Conv2d(in_channels=channels, out_channels=channels, kernel_size=(1, kernel), stride=stride, 
-                        padding=(0, (kernel - 1) // 2), groups=channels, bias=True,)
+dw_torch = nn.Conv2d(in_channels=channels, out_channels=channels, kernel_size=(1, kernel), stride=stride,
+                        padding=(0, (kernel - 1) // 2), groups=channels, bias=True).cuda()
 
 dw.load_state_dict(dw_torch.state_dict())
 
-x = torch.randn(1, channels, 16, 16)
-out_mod2 = dw(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2) # kernels expect channels last only
+x = torch.randn(1, channels, 16, 16, device="cuda").to(memory_format=torch.channels_last)
+out_mod2 = dw(x)
 out_mod_torch = dw_torch(x)
 print("Difference:", (out_mod2 - out_mod_torch).abs().max())
 ```
