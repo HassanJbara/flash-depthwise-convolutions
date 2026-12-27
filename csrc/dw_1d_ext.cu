@@ -29,7 +29,9 @@ static inline void dw1d_scratch_alloc(T **p, size_t bytes,
 #include "../kernels/common.cuh"
 
 #include "../kernels/bwd/dw_1d_f32_back.cuh"
+#include "../kernels/bwd/dw_1d_f32_back_fused.cuh"
 #include "../kernels/bwd/dw_1d_half_back.cuh"
+#include "../kernels/bwd/dw_1d_half_back_fused.cuh"
 #include "../kernels/dw_1d_fused.cuh"
 
 // Optional slab-size override for the fused W->H path (tuning/benchmarking):
@@ -540,26 +542,12 @@ static Dw1dForwardResult dw_1d_fused_cuda(
   auto bias_h_contig = dw1d_bias(x, bias_h);
   const auto act = static_cast<Dw1dActivation>(activation);
 
-  if constexpr (std::is_same_v<E, float>) {
-#if DW1D_DTYPES_F32
-    dispatch_fused_wh(
-        C, sp, rank, K, (int)stride_w, (int)stride_h,
-        dw1d_cptr<float>(x_contig), dw1d_cptr<float>(w_w_contig),
-        dw1d_cptr<float>(w_h_contig), dw1d_mptr<float>(out), N, stream, SBsel,
-        act, state ? dw1d_mptr<float>(*state) : nullptr,
-        bias_w_contig ? dw1d_cptr<float>(*bias_w_contig) : nullptr,
-        bias_h_contig ? dw1d_cptr<float>(*bias_h_contig) : nullptr);
-#endif
-  } else {
-#if DW1D_DTYPES_FP16 || DW1D_DTYPES_BF16
-    dispatch_fused_wh_h2(
-        C, sp, rank, K, (int)stride_w, (int)stride_h, dw1d_cptr<E>(x_contig),
-        dw1d_cptr<E>(w_w_contig), dw1d_cptr<E>(w_h_contig), dw1d_mptr<E>(out),
-        N, stream, SBsel, act, state ? dw1d_mptr<E>(*state) : nullptr,
-        bias_w_contig ? dw1d_cptr<E>(*bias_w_contig) : nullptr,
-        bias_h_contig ? dw1d_cptr<E>(*bias_h_contig) : nullptr);
-#endif
-  }
+  dispatch_fused_wh<E>(C, sp, rank, K, (int)stride_w, (int)stride_h,
+                       dw1d_cptr<E>(x_contig), dw1d_cptr<E>(w_w_contig),
+                       dw1d_cptr<E>(w_h_contig), dw1d_mptr<E>(out), N, stream,
+                       SBsel, act, state ? dw1d_mptr<E>(*state) : nullptr,
+                       bias_w_contig ? dw1d_cptr<E>(*bias_w_contig) : nullptr,
+                       bias_h_contig ? dw1d_cptr<E>(*bias_h_contig) : nullptr);
   return {out, state};
 }
 
@@ -627,31 +615,15 @@ static Dw1dFusedBackwardResult dw_1d_fused_back_cuda(
   auto dbias_h = dw1d_bias_gradient(x, bias_grad_h);
   const auto act = static_cast<Dw1dActivation>(activation);
 
-  if constexpr (std::is_same_v<E, float>) {
-#if DW1D_DTYPES_F32
-    dispatch_fused_wh_back(
-        C, sp, rank, K, (int)stride_w, (int)stride_h,
-        dw1d_cptr<float>(x_contig), dw1d_cptr<float>(w_w_contig),
-        dw1d_cptr<float>(w_h_contig), dw1d_cptr<float>(grad_contig),
-        dw1d_mptr<float>(dX), dw1d_mptr<float>(dW_w), dw1d_mptr<float>(dW_h), N,
-        stream, SB, act, state ? dw1d_cptr<float>(*state) : nullptr,
-        bias_w_contig ? dw1d_cptr<float>(*bias_w_contig) : nullptr,
-        dbias_w ? dw1d_mptr<float>(*dbias_w) : nullptr,
-        dbias_h ? dw1d_mptr<float>(*dbias_h) : nullptr);
-#endif
-  } else {
-#if DW1D_DTYPES_FP16 || DW1D_DTYPES_BF16
-    dispatch_fused_wh_back_h2(
-        C, sp, rank, K, (int)stride_w, (int)stride_h, dw1d_cptr<E>(x_contig),
-        dw1d_cptr<E>(w_w_contig), dw1d_cptr<E>(w_h_contig),
-        dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX), dw1d_mptr<E>(dW_w),
-        dw1d_mptr<E>(dW_h), N, stream, SB, act,
-        state ? dw1d_cptr<E>(*state) : nullptr,
-        bias_w_contig ? dw1d_cptr<E>(*bias_w_contig) : nullptr,
-        dbias_w ? dw1d_mptr<E>(*dbias_w) : nullptr,
-        dbias_h ? dw1d_mptr<E>(*dbias_h) : nullptr);
-#endif
-  }
+  dispatch_fused_wh_back<E>(
+      C, sp, rank, K, (int)stride_w, (int)stride_h, dw1d_cptr<E>(x_contig),
+      dw1d_cptr<E>(w_w_contig), dw1d_cptr<E>(w_h_contig),
+      dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX), dw1d_mptr<E>(dW_w),
+      dw1d_mptr<E>(dW_h), N, stream, SB, act,
+      state ? dw1d_cptr<E>(*state) : nullptr,
+      bias_w_contig ? dw1d_cptr<E>(*bias_w_contig) : nullptr,
+      dbias_w ? dw1d_mptr<E>(*dbias_w) : nullptr,
+      dbias_h ? dw1d_mptr<E>(*dbias_h) : nullptr);
   return {dX, dW_w, dW_h, dbias_w, dbias_h};
 }
 

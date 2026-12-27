@@ -1,5 +1,4 @@
-"""Integration tests for the non-square / per-axis-stride kernels.
-
+"""
 Run after building the extension:
     pytest tests/test_integration.py -q
 
