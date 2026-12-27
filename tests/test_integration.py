@@ -944,8 +944,8 @@ def test_causal_invalid_input():
     x = torch.randn(2, 7, 32, device=DEV)
     with pytest.raises(ValueError, match="shape"):
         dw_1d_causal(x.unsqueeze(1), torch.randn(9, 32, device=DEV))
-    with pytest.raises(RuntimeError, match="C must be"):
-        dw_1d_causal(x[..., :4], torch.randn(9, 4, device=DEV))
+    with pytest.raises(RuntimeError, match="C must be 3 or an even integer"):
+        dw_1d_causal(x[..., :5], torch.randn(9, 5, device=DEV))
     with pytest.raises(RuntimeError, match="K must be"):
         dw_1d_causal(x, torch.randn(1, 32, device=DEV))
 
@@ -1020,12 +1020,61 @@ def test_forward_c32_regression():
     assert torch.allclose(got, exp, rtol=1e-4, atol=1e-4), (got - exp).abs().max()
 
 
-@pytest.mark.parametrize("channels", [1, 2, 4, 5])
-def test_forward_rejects_uncompiled_channels_c3(channels):
+@pytest.mark.parametrize("channels", [1, 5, 7, 33])
+def test_forward_rejects_unsupported_channels(channels):
     x = rand_nhwc(1, 5, 7, channels)
     wt = torch.randn(9, channels, device=DEV)
-    with pytest.raises(RuntimeError, match="C must be 3 or a positive multiple"):
+    with pytest.raises(RuntimeError, match="C must be 3 or an even integer"):
         dw_1d(x, wt)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float32, torch.float16, torch.bfloat16],
+    ids=["fp32", "fp16", "bf16"],
+)
+@pytest.mark.parametrize("channels", [2, 4, 40, 80, 300])
+def test_arbitrary_even_channels_forward_backward(dtype, channels):
+    torch.manual_seed(100 + channels)
+    x = (torch.randn(2, 11, 13, channels, device=DEV, dtype=dtype) * 0.25).requires_grad_()
+    w_w = (torch.randn(7, channels, device=DEV, dtype=dtype) * 0.25).requires_grad_()
+    w_h = (torch.randn(7, channels, device=DEV, dtype=dtype) * 0.25).requires_grad_()
+    bias = (torch.randn(channels, device=DEV, dtype=dtype) * 0.1).requires_grad_()
+
+    xr = x.detach().float().requires_grad_()
+    wwr = w_w.detach().float().requires_grad_()
+    whr = w_h.detach().float().requires_grad_()
+    br = bias.detach().float().requires_grad_()
+
+    got = dw_1d_fused(x, w_w, w_h, bias_h=bias)
+    exp = ref_dw1d(ref_dw1d(xr, wwr, 0, 1).to(dtype).float(), whr, 1, 1, bias=br)
+    grad = torch.randn_like(got) * 0.25
+    got.backward(grad)
+    exp.backward(grad.float())
+
+    tol = 1e-3 if dtype == torch.float32 else 5e-2
+    assert _rel(got, exp) < tol
+    assert _rel(x.grad, xr.grad) < tol
+    assert _rel(w_w.grad, wwr.grad) < tol
+    assert _rel(w_h.grad, whr.grad) < tol
+    assert _rel(bias.grad, br.grad) < tol
+
+    got_up = dw_1d_transposed(x.detach(), w_w.detach(), 0, 2, 1)
+    exp_up = ref_dw1d_transposed(xr.detach(), wwr.detach(), 0, 2, 1)
+    assert _rel(got_up, exp_up) < tol
+
+    x_c = (torch.randn(2, 17, channels, device=DEV, dtype=dtype) * 0.25).requires_grad_()
+    w_c = (torch.randn(5, channels, device=DEV, dtype=dtype) * 0.25).requires_grad_()
+    xr_c = x_c.detach().float().requires_grad_()
+    wr_c = w_c.detach().float().requires_grad_()
+    yc = dw_1d_causal(x_c, w_c)
+    ycr = ref_dw1d_causal(xr_c, wr_c)
+    gc = torch.randn_like(yc) * 0.25
+    yc.backward(gc)
+    ycr.backward(gc.float())
+    assert _rel(yc, ycr) < tol
+    assert _rel(x_c.grad, xr_c.grad) < tol
+    assert _rel(w_c.grad, wr_c.grad) < tol
 
 
 @pytest.mark.parametrize("shape", [(2, 64, 32), (2, 128, 7)])
@@ -1215,13 +1264,13 @@ def test_fused_c3_slab_tail(dtype):
     [torch.float32, torch.float16, torch.bfloat16],
     ids=["fp32", "fp16", "bf16"],
 )
-@pytest.mark.parametrize("channels", [1, 2, 4, 5])
-def test_unsupported_small_channels(dtype, channels):
+@pytest.mark.parametrize("channels", [1, 5, 7, 33])
+def test_unsupported_odd_channels(dtype, channels):
     x = rand_nhwc(1, 5, 7, channels, dtype)
     wt = torch.randn(9, channels, device=DEV, dtype=dtype)
-    with pytest.raises(RuntimeError, match="C must be 3 or"):
+    with pytest.raises(RuntimeError, match="C must be 3 or an even integer"):
         dw_1d(x, wt, 0, 2)
-    with pytest.raises(RuntimeError, match="C must be 3 or"):
+    with pytest.raises(RuntimeError, match="C must be 3 or an even integer"):
         dw_1d_fused(x, wt, wt, 2, 2)
 
 

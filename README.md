@@ -62,6 +62,7 @@ differentiably, just like weights. Transposed operations remain bias-free.
 
 - Only supports channels-last memory format.
 - Only supports depthwise convolutions (groups must equal the number of channels).
+- Channel count `C` must be `3` or an even integer `>= 2`.
 - Supported strides are 1, 2, 3, 4.
 - Performance tuned for A100 specifically, so performance on other GPUs may vary.
 
@@ -84,16 +85,12 @@ Where `TORCH_CUDA_ARCH_LIST` specifies the CUDA architectures to build for, e.g.
 
 - `DW1D_K_MIN` and `DW1D_K_MAX`: Minimum and maximum kernel size to be compiled.
 - `DW1D_K_VALUES`: Optional sparse list of kernel sizes (e.g. `"3 7 15 31"`), compiled one per translation unit; overrides `DW1D_K_MIN`/`DW1D_K_MAX`. Other K values then raise an error at runtime. Useful for fast benchmark builds.
-- `DW1D_C_MIN`, `DW1D_C_STEP`, and `DW1D_C_MAX`: Minimum, step, and maximum of the regular channel walk. The minimum and step must be positive multiples of 32; both default to 32. C=3 is a separate specialization and is always compiled, regardless of `DW1D_C_MIN`. For example, min 64, step 32, max 128 compiles C=3,64,96,128. `DW1D_C_MAX=3` selects only the C=3 specialization.
 - `DW1D_S_VALUES`: Stride values to be supported as a list. Using values larger than 4 is untested.
 - `DW1D_DTYPES`: Data types to be compiled as a list. Options: `f32`, `fp16`, `bf16`.
 - `DW1D_ACTIVATIONS`: Activation functions to be compiled as a list. Options: `relu`, `silu`, `none`.
 - `DW1D_CAUSAL`: Boolean flag to compile causal convolutions or not.
 
-Before the compilation starts, the script `gen_slices.py` generates the necessary slices for a parallel compilation depending on the specified configuration. Note that compilation runs in parallel and uses a lot of RAM (~64-80 GB). It also takes a while to complete, depending on configuration and number of cores.
-
-Set `DW1D_C_MIN=64` for package builds, pass `--c-min 64` directly to the generator,
-or use `make slices C_MIN=64`. C=3 remains included in all three cases.
+Before the compilation starts, the script `gen_slices.py` generates the necessary slices for a parallel compilation depending on the specified configuration. Note that compilation runs in parallel and uses a lot of RAM. It also takes a while to complete, depending on configuration and number of cores.
 
 ## Performance
 

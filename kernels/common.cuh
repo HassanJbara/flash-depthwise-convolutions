@@ -16,14 +16,9 @@
 
 #include "dw_1d_config.gen.cuh"
 
-#ifndef DW1D_C_MIN
-#define DW1D_C_MIN 32
-#endif
-
 constexpr bool dw1d_channels_supported(int channels)
 {
-    return channels == 3 || (channels >= DW1D_C_MIN && channels <= DW1D_C_MAX &&
-                             (channels - DW1D_C_MIN) % DW1D_C_STEP == 0);
+    return channels == 3 || (channels >= 2 && channels % 2 == 0);
 }
 
 #define CT 32 // channels per block-x (one warp), coalesced in NHWC
@@ -205,8 +200,6 @@ static __device__ __forceinline__ typename Dw1dPair<E>::P dw1d_activate_pair(
     return Tr::from_f2(make_float2(dw1d_activate<Activation>(rounded.x), dw1d_activate<Activation>(rounded.y)));
 }
 
-constexpr int dw1d_cbf(int C) { return (C < CT) ? C : CT; }               // channels/block, f32
-constexpr int dw1d_cbh(int C) { return C % (2 * CT) == 0 ? CT : CT / 2; } // half2-channels/block, h2
 // working-axis tile count (blockDim.y). Clamped to >=1 so tiny D (D<RX) still launches one tile
 // (its DB=RX>D positions are covered by the in-kernel bounds guards + ceil-div grid.y). Caps at TX,
 // so DB=TX*RX is the per-block span for any D>=TX*RX and larger D is covered by extra grid.y tiles.

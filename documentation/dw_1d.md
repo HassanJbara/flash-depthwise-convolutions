@@ -93,7 +93,7 @@ combining their kernel instantiations into one translation unit.
 Use narrow K/channel/stride selections while iterating:
 
 ```sh
-python gen_slices.py --k-min 4 --k-max 4 --c-max 32 --s-values 1 --dtypes f32 --activations relu silu
+python gen_slices.py --k-min 4 --k-max 4 --s-values 1 --dtypes f32 --activations relu silu
 ```
 
 The CLI also reads `DW1D_ACTIVATIONS` (default `none`); `setup.py` passes the same
@@ -205,8 +205,8 @@ W-axis FP32 tiles. For output position `t`, tap `k` reads `x[t+k-(K-1)]`, with o
 positions zero-filled. The weight order matches grouped `F.conv1d` with `padding=K-1` and
 the output cropped to `L`.
 
-FP32, FP16, and BF16 are supported with either parity in the compiled range, stride 1, and the existing
-C=3 or multiple-of-32 channel counts. Backward computes both input and weight gradients using
+FP32, FP16, and BF16 are supported with either parity in the compiled range, stride 1, and
+C=3 or any even channel count >= 2. Backward computes both input and weight gradients using
 separate causal dX/dW kernels. The 16-bit paths accumulate in FP32 and cast dW once after its
 FP32 reduction. Optional `bias=` uses the same epilogue and gradient reduction as
 ordinary convolution. There is no packed-sequence boundary handling; separate batch rows
@@ -215,9 +215,7 @@ Keep tokens in NLC order to avoid a layout copy; ordinary contiguous NCL input r
 transpose copy.
 
 For reproducible matched-shape timings, run `bench_causal.py` once per `--impl torch|causal|raw`
-and `--dtype float32|float16|bfloat16` in separate processes. The benchmark is bias-free;
-the BF16, bias-enabled `C=756` example in `play.ipynb` remains a different workload because
-this kernel does not support that channel count.
+and `--dtype float32|float16|bfloat16` in separate processes. The benchmark is bias-free.
 
 > **The tables below were recorded on an L4 (300 GB/s, 48 MB L2); the current box is an L40S
 > (864 GB/s, 96 MB L2).** Absolute GB/s and the "% of roofline" conclusions have not been
@@ -239,15 +237,13 @@ variants live in `dw_1d_alt.cuh`.
 Pinning both K bounds and both C bounds (`dispatch_smem_f32<K,K,C,C>`) collapses the instantiation
 tree to a single point — that is what makes the single-TU harness compile in seconds.
 
-## C=3 support and fast iteration
+## Channel support and fast iteration
 
-Standalone forward, backward, transposed, and fused W->H passes support C=3 for fp32, fp16,
-and bf16 as a separate specialization alongside the existing C=32,64,... channel walk;
-`DW1D_C_MIN=32` and `DW1D_C_STEP=32` are the defaults. The regular walk is
-`C_MIN, C_MIN+C_STEP, ... <= C_MAX`; C=3 is always included separately, even if
-the regular minimum is raised. Minimum and step must be positive multiples of 32.
-Use `DW1D_C_MAX=3` for a C=3-only build. Package builds read `DW1D_C_MIN`, direct
-generation accepts `--c-min`, and Make accepts `C_MIN`. The fp16/bf16 standalone passes use scalar C=3 paths rather than
+Standalone forward, backward, transposed, causal, and fused W->H passes support C=3 and any
+even channel count >= 2 at runtime for fp32, fp16, and bf16 without a compile-time channel walk.
+Multiples of 32 (and 64 for packed 16-bit) dispatch to unguarded full-tile kernels (`Tail=false`),
+while non-multiple-of-32 even channel counts dispatch to tail-guarded kernels (`Tail=true`) that
+mask inactive lanes on the final channel block. The fp16/bf16 standalone passes use scalar C=3 paths rather than
 interpreting adjacent channels as pairs. Backward accumulates dW in fp32 scratch before casting
 to the input dtype. Fused W->H reuses the standalone passes over slabs, including in 3D mode.
 The C=3, stride-2 forward specialization processes two folded lines per block; other strides
@@ -256,19 +252,19 @@ retain the one-line layout.
 To build and test one K and one stride without compiling the full matrix:
 
 ```sh
-DW1D_K_MIN=9 DW1D_K_MAX=9 DW1D_C_MAX=3 DW1D_S_VALUES=2 MAX_JOBS=4 python setup.py build_ext --inplace
+DW1D_K_MIN=9 DW1D_K_MAX=9 DW1D_S_VALUES=2 MAX_JOBS=4 python setup.py build_ext --inplace
 python -m pytest tests/test_integration.py -q -k 'forward_c3 and s2'
 ```
 
 `DW1D_S_VALUES` defaults to `1 2 3 4`; a reduced build rejects omitted strides. Slice
 generation leaves unchanged outputs untouched, so rebuilding the same configuration reuses
-objects. This probe extension only supports its compiled K, stride, and channel range; rebuild
+objects. This probe extension only supports its compiled K and stride range; rebuild
 with normal defaults before using other shapes.
 
 For the native even-K public-API probe (including odd-K regression cases):
 
 ```sh
-DW1D_K_MIN=2 DW1D_K_MAX=4 DW1D_C_MAX=32 DW1D_S_VALUES=1 MAX_JOBS=4 python setup.py build_ext --inplace
+DW1D_K_MIN=2 DW1D_K_MAX=4 DW1D_S_VALUES=1 MAX_JOBS=4 python setup.py build_ext --inplace
 python -m pytest tests/test_integration.py -q -k even_k_probe
 ```
 
