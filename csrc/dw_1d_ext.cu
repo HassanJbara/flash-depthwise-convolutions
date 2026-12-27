@@ -11,7 +11,6 @@
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
-#include <vector>
 
 // Route scratch buffers through PyTorch's caching allocator (see
 // dw_1d_fused.cuh).
@@ -26,13 +25,7 @@ static inline void dw1d_scratch_alloc(T **p, size_t bytes,
 #define DW1D_SCRATCH_FREE(p, stream)                                           \
   c10::cuda::CUDACachingAllocator::raw_delete((p))
 
-#include "../kernels/common.cuh"
-
-#include "../kernels/bwd/dw_1d_f32_back.cuh"
-#include "../kernels/bwd/dw_1d_f32_back_fused.cuh"
-#include "../kernels/bwd/dw_1d_half_back.cuh"
-#include "../kernels/bwd/dw_1d_half_back_fused.cuh"
-#include "../kernels/dw_1d_fused.cuh"
+#include "../kernels/router.cuh"
 
 // Optional slab-size override for the fused W->H path (tuning/benchmarking):
 // DW1D_FUSED_SB=<n>. Read once; <=0 or unset keeps the built-in heuristic.
@@ -335,25 +328,14 @@ static Dw1dBackwardResult dw_1d_back_cuda(
   auto dbias = dw1d_bias_gradient(x, bias_grad);
   const auto act = static_cast<Dw1dActivation>(activation);
 
-  if constexpr (std::is_same_v<E, float>) {
-#if DW1D_DTYPES_F32
-    dispatch_back_f32(C, sp, rank, K, dw1d_cptr<float>(x_contig),
-                      dw1d_cptr<float>(w_contig), dw1d_mptr<float>(dX),
-                      dw1d_mptr<float>(dW), dw1d_cptr<float>(grad_contig), N,
-                      stream, dw_axis, true, (int)stride, act,
-                      state ? dw1d_cptr<float>(*state) : nullptr,
-                      dbias ? dw1d_mptr<float>(*dbias) : nullptr);
-#endif
-  } else {
-#if DW1D_DTYPES_FP16 || DW1D_DTYPES_BF16
-    dispatch_back_h2_mt(C, sp, rank, K, dw1d_cptr<E>(x_contig),
-                        dw1d_cptr<E>(w_contig), dw1d_mptr<E>(dX),
-                        dw1d_mptr<E>(dW), dw1d_cptr<E>(grad_contig), N, stream,
-                        dw_axis, (int)stride, act,
-                        state ? dw1d_cptr<E>(*state) : nullptr,
-                        dbias ? dw1d_mptr<E>(*dbias) : nullptr);
-#endif
-  }
+  Dw1dFp32GradBuf<E> grad_buf(dw1d_mptr<E>(dW),
+                              dbias ? dw1d_mptr<E>(*dbias) : nullptr, K, C,
+                              stream);
+  route_back<E>(C, sp, rank, K, dw1d_cptr<E>(x_contig), dw1d_cptr<E>(w_contig),
+                dw1d_mptr<E>(dX), grad_buf.dW, dw1d_cptr<E>(grad_contig), N,
+                stream, dw_axis, (int)stride, act,
+                state ? dw1d_cptr<E>(*state) : nullptr, grad_buf.dbias);
+  grad_buf.flush();
   return {dX, dW, dbias};
 }
 
@@ -442,47 +424,35 @@ static Dw1dBackwardResult dw_1d_causal_back_cuda(
   auto dbias = dw1d_bias_gradient(x, bias_grad);
   const auto act = static_cast<Dw1dActivation>(activation);
 
+  Dw1dFp32GradBuf<E> grad_buf(dw1d_mptr<E>(dW),
+                              dbias ? dw1d_mptr<E>(*dbias) : nullptr, K, C,
+                              stream);
   if constexpr (std::is_same_v<E, float>) {
 #if DW1D_DTYPES_F32
-    cudaMemsetAsync(dw1d_mptr<float>(dW), 0, (size_t)K * C * sizeof(float),
-                    stream);
-    if (dbias)
-      cudaMemsetAsync(dw1d_mptr<float>(*dbias), 0, (size_t)C * sizeof(float),
-                      stream);
     dispatch_dX_f32_causal_mt(C, sp, 2, K, dw1d_cptr<float>(w_contig),
                               dw1d_cptr<float>(grad_contig),
                               dw1d_mptr<float>(dX), N, stream, Dw1dAxis::W, 1,
                               act, state ? dw1d_cptr<float>(*state) : nullptr);
     dispatch_dW_f32_r_causal_mt(C, sp, 2, K, dw1d_cptr<float>(x_contig),
-                                dw1d_cptr<float>(grad_contig),
-                                dw1d_mptr<float>(dW), N, stream, Dw1dAxis::W, 1,
-                                act, state ? dw1d_cptr<float>(*state) : nullptr,
-                                dbias ? dw1d_mptr<float>(*dbias) : nullptr);
+                                dw1d_cptr<float>(grad_contig), grad_buf.dW, N,
+                                stream, Dw1dAxis::W, 1, act,
+                                state ? dw1d_cptr<float>(*state) : nullptr,
+                                grad_buf.dbias);
 #endif
   } else {
 #if DW1D_DTYPES_FP16 || DW1D_DTYPES_BF16
-    float *dWf = nullptr;
-    const long long count = (long long)K * C;
-    const long long total = count + (dbias ? C : 0);
-    DW1D_SCRATCH_ALLOC(&dWf, (size_t)total * sizeof(float), stream);
-    cudaMemsetAsync(dWf, 0, (size_t)total * sizeof(float), stream);
     dispatch_dX_h2_causal_mt(C, sp, 2, K, dw1d_cptr<E>(w_contig),
                              dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX), N,
                              stream, Dw1dAxis::W, 1, act,
                              state ? dw1d_cptr<E>(*state) : nullptr);
-    dispatch_dW_h2_r_causal_mt(
-        C, sp, 2, K, dw1d_cptr<E>(x_contig), dw1d_cptr<E>(grad_contig), dWf, N,
-        stream, Dw1dAxis::W, 1, act, state ? dw1d_cptr<E>(*state) : nullptr,
-        dbias ? dWf + count : nullptr);
-    if (dbias)
-      dw1d_cast_gradients<<<(total + 255) / 256, 256, 0, stream>>>(
-          dWf, dw1d_mptr<E>(dW), count, dw1d_mptr<E>(*dbias), C);
-    else
-      dw1d_cast_f32_to<<<(count + 255) / 256, 256, 0, stream>>>(
-          dWf, dw1d_mptr<E>(dW), count);
-    DW1D_SCRATCH_FREE(dWf, stream);
+    dispatch_dW_h2_r_causal_mt(C, sp, 2, K, dw1d_cptr<E>(x_contig),
+                               dw1d_cptr<E>(grad_contig), grad_buf.dW, N,
+                               stream, Dw1dAxis::W, 1, act,
+                               state ? dw1d_cptr<E>(*state) : nullptr,
+                               grad_buf.dbias);
 #endif
   }
+  grad_buf.flush();
   return {dX, dW, dbias};
 }
 #endif // DW1D_CAUSAL
@@ -542,7 +512,7 @@ static Dw1dForwardResult dw_1d_fused_cuda(
   auto bias_h_contig = dw1d_bias(x, bias_h);
   const auto act = static_cast<Dw1dActivation>(activation);
 
-  dispatch_fused_wh<E>(C, sp, rank, K, (int)stride_w, (int)stride_h,
+  route_fused_wh<E>(C, sp, rank, K, (int)stride_w, (int)stride_h,
                        dw1d_cptr<E>(x_contig), dw1d_cptr<E>(w_w_contig),
                        dw1d_cptr<E>(w_h_contig), dw1d_mptr<E>(out), N, stream,
                        SBsel, act, state ? dw1d_mptr<E>(*state) : nullptr,
@@ -615,7 +585,7 @@ static Dw1dFusedBackwardResult dw_1d_fused_back_cuda(
   auto dbias_h = dw1d_bias_gradient(x, bias_grad_h);
   const auto act = static_cast<Dw1dActivation>(activation);
 
-  dispatch_fused_wh_back<E>(
+  route_fused_wh_back<E>(
       C, sp, rank, K, (int)stride_w, (int)stride_h, dw1d_cptr<E>(x_contig),
       dw1d_cptr<E>(w_w_contig), dw1d_cptr<E>(w_h_contig),
       dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX), dw1d_mptr<E>(dW_w),
@@ -735,34 +705,27 @@ dw_1d_transposed_back_cuda(const torch::stable::Tensor &grad,
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
 
+  Dw1dFp32GradBuf<E> grad_buf(dw1d_mptr<E>(dW), nullptr, K, C, stream);
   if constexpr (std::is_same_v<E, float>) {
 #if DW1D_DTYPES_F32
     dispatch_smem_f32_mt(C, sp, rank, K, dw1d_cptr<float>(grad_contig),
                          dw1d_cptr<float>(w_contig), dw1d_mptr<float>(dX), N,
                          stream, dw_axis, (int)stride);
-    cudaMemsetAsync(dw1d_mptr<float>(dW), 0, (size_t)K * C * sizeof(float),
-                    stream);
     dispatch_dW_f32_r_mt(C, sp, rank, K, dw1d_cptr<float>(grad_contig),
-                         dw1d_cptr<float>(x_contig), dw1d_mptr<float>(dW), N,
-                         stream, dw_axis, (int)stride);
+                         dw1d_cptr<float>(x_contig), grad_buf.dW, N, stream,
+                         dw_axis, (int)stride);
 #endif
   } else {
 #if DW1D_DTYPES_FP16 || DW1D_DTYPES_BF16
     dispatch_smem_pipe_h2_mt(C, sp, rank, K, dw1d_cptr<E>(grad_contig),
                              dw1d_cptr<E>(w_contig), dw1d_mptr<E>(dX), N,
                              stream, dw_axis, (int)stride);
-    float *dWf = nullptr;
-    const long long n = (long long)K * C;
-    DW1D_SCRATCH_ALLOC(&dWf, (size_t)n * sizeof(float), stream);
-    cudaMemsetAsync(dWf, 0, (size_t)n * sizeof(float), stream);
     dispatch_dW_h2_r_mt(C, sp, rank, K, dw1d_cptr<E>(grad_contig),
-                        dw1d_cptr<E>(x_contig), dWf, N, stream, dw_axis,
+                        dw1d_cptr<E>(x_contig), grad_buf.dW, N, stream, dw_axis,
                         (int)stride);
-    dw1d_cast_f32_to<<<(int)((n + 255) / 256), 256, 0, stream>>>(
-        dWf, dw1d_mptr<E>(dW), n);
-    DW1D_SCRATCH_FREE(dWf, stream);
 #endif
   }
+  grad_buf.flush();
   return std::make_tuple(dX, dW);
 }
 
