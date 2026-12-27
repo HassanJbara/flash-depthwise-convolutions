@@ -13,7 +13,7 @@ Results are kept per GPU in `benchmarks/results/<gpu>/` (e.g. `benchmarks/result
 Build only what the sweeps need (`TORCH_CUDA_ARCH_LIST`: 8.0 for A100, 8.9 for L4, 9.0 for H100):
 
 ```bash
-TORCH_CUDA_ARCH_LIST=8.9 DW1D_K_VALUES="3 5 7 9 15 31 63 127" DW1D_C_MIN=64 DW1D_C_STEP=32 DW1D_C_MAX=64 \
+TORCH_CUDA_ARCH_LIST=8.9 DW1D_K_VALUES="3 5 7 9 15 31 63 127" \
 DW1D_S_VALUES="1 2" DW1D_DTYPES="f32 fp16 bf16" DW1D_ACTIVATIONS=none DW1D_CAUSAL=0 \
 pip install --no-build-isolation --no-deps -v .
 ```

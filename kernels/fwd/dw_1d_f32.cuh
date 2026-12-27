@@ -27,7 +27,7 @@
 // At S=1 this matches PyTorch same padding. Dout==D and this is bit-identical to the unstrided kernel it replaces
 // (SW=(DBT*RX-1)*S+K == DBT*RX+K-1, sm[(o0+rx)*S+kx] == sm[o0+rx+kx]).
 template <int K, int RX, int CB, int DBT, int S, bool TrivialT, int ROWS = 1, bool Causal = false,
-          Dw1dActivation Activation = Dw1dActivation::None>
+          Dw1dActivation Activation = Dw1dActivation::None, bool Tail = false>
 __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ w,
                          float *__restrict__ out, int C, int D, int Dout, int Targ, long long NLines,
                          float *__restrict__ preactivation = nullptr, const float *__restrict__ bias = nullptr)
@@ -62,7 +62,7 @@ __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ 
     for (int i = ty; i < SW; i += blockDim.y, addr += step)
     {
         const int workingIdx = workingStart * S + i - pad;
-        if ((ROWS == 1 || line < NLines) && workingIdx >= 0 && workingIdx < D)
+        if ((!Tail || c < C) && (ROWS == 1 || line < NLines) && workingIdx >= 0 && workingIdx < D)
             sm[threadIdx.z][i][ch] = x[addr];
         else
             sm[threadIdx.z][i][ch] = 0.f; // halo padding
@@ -75,7 +75,7 @@ __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ 
     // trip count over more warps when Dout/DBT is small), this whole warp's RX-block can be
     // entirely beyond Dout. The only block-wide barrier is above, so inactive lanes can exit
     // without skipping a later synchronization or doing RX*K FMAs for discarded results.
-    if ((ROWS > 1 && line >= NLines) || workingStart + o0 >= Dout)
+    if ((Tail && c >= C) || (ROWS > 1 && line >= NLines) || workingStart + o0 >= Dout)
         return;
 
     float acc[RX];
@@ -135,9 +135,9 @@ __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ 
 // grid.x carries the folded non-working-dim count (N*D*D can exceed the 65535 grid.y/z cap);
 // grid.z carries the channel-group count.
 
-template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, bool Causal = false,
-          Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_smem_f32_dbf(int k, const float *x, const float *w, float *o, Dw1dExtents e,
+template <int CBF, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None, bool Tail = false>
+static void dispatch_smem_f32_dbf(int c, int k, const float *x, const float *w, float *o, Dw1dExtents e,
                                   cudaStream_t stream = 0, float *preactivation = nullptr, const float *bias = nullptr)
 {
     if constexpr (K <= Khi)
@@ -145,57 +145,47 @@ static void dispatch_smem_f32_dbf(int k, const float *x, const float *w, float *
         if (k == K)
         {
             constexpr int RX = dw1d_rx_for_s(S);
-            constexpr int CBF = dw1d_cbf(C);
             constexpr int DB = DBF * RX; // positions per block along the working axis
-            constexpr int ROWS = C == 3 && S == 2 ? 2 : 1;
-            dim3 g((unsigned)((e.lines + ROWS - 1) / ROWS), (e.dout + DB - 1) / DB, C / CBF);
+            constexpr int ROWS = CBF == 3 && S == 2 ? 2 : 1;
+            dim3 g((unsigned)((e.lines + ROWS - 1) / ROWS), (e.dout + DB - 1) / DB, (c + CBF - 1) / CBF);
             dim3 b(CBF, DBF, ROWS);
 
             if (e.t == 1)
-                dw1d_f32<K, RX, CBF, DBF, S, true, ROWS, Causal, Activation><<<g, b, 0, stream>>>(x, w, o, C, e.dwork, e.dout, e.t, e.lines, preactivation, bias);
+                dw1d_f32<K, RX, CBF, DBF, S, true, ROWS, Causal, Activation, Tail><<<g, b, 0, stream>>>(x, w, o, c, e.dwork, e.dout, e.t, e.lines, preactivation, bias);
             else
-                dw1d_f32<K, RX, CBF, DBF, S, false, ROWS, Causal, Activation><<<g, b, 0, stream>>>(x, w, o, C, e.dwork, e.dout, e.t, e.lines, preactivation, bias);
+                dw1d_f32<K, RX, CBF, DBF, S, false, ROWS, Causal, Activation, Tail><<<g, b, 0, stream>>>(x, w, o, c, e.dwork, e.dout, e.t, e.lines, preactivation, bias);
         }
         else
-            dispatch_smem_f32_dbf<C, DBF, S, K + 1, Khi, Causal, Activation>(k, x, w, o, e, stream, preactivation, bias);
+            dispatch_smem_f32_dbf<CBF, DBF, S, K + 1, Khi, Causal, Activation, Tail>(c, k, x, w, o, e, stream, preactivation, bias);
     }
 }
 
 // Walk DBF in [1, TX]; the runtime dbf = dw1d_dbf(dout, dw1d_rx_for_s(S)) selects the specialization.
-template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, bool Causal = false,
-          Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_smem_f32_c(int dbf, int k, const float *x, const float *w, float *o, Dw1dExtents e,
+template <int CBF, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, bool Causal = false,
+          Dw1dActivation Activation = Dw1dActivation::None, bool Tail = false>
+static void dispatch_smem_f32_c(int c, int dbf, int k, const float *x, const float *w, float *o, Dw1dExtents e,
                                 cudaStream_t stream = 0, float *preactivation = nullptr, const float *bias = nullptr)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_smem_f32_dbf<C, DBF, S, Klo, Khi, Causal, Activation>(k, x, w, o, e, stream, preactivation, bias);
+            dispatch_smem_f32_dbf<CBF, DBF, S, Klo, Khi, Causal, Activation, Tail>(c, k, x, w, o, e, stream, preactivation, bias);
         else
-            dispatch_smem_f32_c<C, Klo, Khi, S, DBF + 1, DBFhi, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
+            dispatch_smem_f32_c<CBF, Klo, Khi, S, DBF + 1, DBFhi, Causal, Activation, Tail>(c, dbf, k, x, w, o, e, stream, preactivation, bias);
     }
 }
 
-// Select C=3 or walk C in 32-steps for a fixed (template) S.
-template <int Klo, int Khi, int S, int C = DW1D_C_MIN, int Chi = DW1D_C_MAX, bool Causal = false,
+// Select C=3, multiple-of-32 fast path, or tail-guarded even C for a fixed (template) S.
+template <int Klo, int Khi, int S, bool Causal = false,
           Dw1dActivation Activation = Dw1dActivation::None>
 static void dispatch_smem_f32_cwalk(int c, int k, const float *x, const float *w, float *o,
                                     Dw1dExtents e, cudaStream_t stream, float *preactivation = nullptr, const float *bias = nullptr)
 {
+    const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
     if (c == 3)
-    {
-        const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
-        dispatch_smem_f32_c<3, Klo, Khi, S, 1, TX, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
-        return;
-    }
-    if constexpr (C <= Chi)
-    {
-        if (c == C)
-        {
-            const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
-            dispatch_smem_f32_c<C, Klo, Khi, S, 1, TX, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
-        }
-        else
-            dispatch_smem_f32_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi, Causal, Activation>(c, k, x, w, o, e, stream, preactivation, bias);
-    }
+        dispatch_smem_f32_c<3, Klo, Khi, S, 1, TX, Causal, Activation, false>(c, dbf, k, x, w, o, e, stream, preactivation, bias);
+    else if (c % CT == 0)
+        dispatch_smem_f32_c<CT, Klo, Khi, S, 1, TX, Causal, Activation, false>(c, dbf, k, x, w, o, e, stream, preactivation, bias);
+    else
+        dispatch_smem_f32_c<CT, Klo, Khi, S, 1, TX, Causal, Activation, true>(c, dbf, k, x, w, o, e, stream, preactivation, bias);
 }

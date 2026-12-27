@@ -34,12 +34,9 @@ BANNER = (
 class BuildConfig:
     k_min: int = 2
     k_max: int = 128
-    c_step: int = 32
-    c_max: int = 128
     s_values: list[int] = field(default_factory=lambda: [1, 2, 3, 4])
     k_buckets: list[tuple[int, int, int]] = field(default_factory=list)
     k_bucket_size: int = 8
-    c_min: int = 32
     k_values: list[int] | None = None  # sparse K list; overrides k_min/k_max
 
     def __post_init__(self):
@@ -52,14 +49,6 @@ class BuildConfig:
             )
         if self.k_bucket_size < 1:
             raise ValueError("k_bucket_size must be positive")
-        if self.c_min < 32 or self.c_min % 32:
-            raise ValueError(
-                "c_min must be a positive multiple of 32; C=3 is always included separately"
-            )
-        if self.c_step < 32 or self.c_step % 32:
-            raise ValueError("c_step must be a positive multiple of 32")
-        if self.c_max != 3 and self.c_max < self.c_min:
-            raise ValueError("c_max must be greater than or equal to c_min")
         if not self.k_buckets:
             if self.k_values:
                 self.k_buckets = [(i, k, k) for i, k in enumerate(self.k_values)]
@@ -113,7 +102,7 @@ FAMILIES = [
         func_prefix="dw1d_causal_f32_slice",
         header="../kernels/fwd/dw_1d_f32.cuh",
         cwalk="dispatch_smem_f32_cwalk",
-        cwalk_extra=["DW1D_C_MIN", "DW1D_C_MAX", "true"],
+        cwalk_extra=["true"],
         params=[("const float *", "x"), ("const float *", "w"), ("float *", "o")],
         mt_name="dispatch_smem_f32_causal_mt",
         s_values=(1,),
@@ -134,7 +123,7 @@ FAMILIES = [
         func_prefix="dw1d_causal_h2_slice",
         header="../kernels/fwd/dw_1d_half.cuh",
         cwalk="dispatch_smem_pipe_h2_cwalk",
-        cwalk_extra=["GVAL", "DW1D_C_MIN", "DW1D_C_MAX", "true"],
+        cwalk_extra=["GVAL", "true"],
         params=[("const half *", "x"), ("const half *", "w"), ("half *", "o")],
         mt_name="dispatch_smem_pipe_h2_causal_mt",
         s_values=(1,),
@@ -181,7 +170,7 @@ FAMILIES = [
         func_prefix="dw1d_dX_causal_f32_slice",
         header="../kernels/bwd/dw_1d_f32_back.cuh",
         cwalk="dispatch_dX_f32_cwalk",
-        cwalk_extra=["DW1D_C_MIN", "DW1D_C_MAX", "true"],
+        cwalk_extra=["true"],
         params=[("const float *", "w"), ("const float *", "v"), ("float *", "dX")],
         mt_name="dispatch_dX_f32_causal_mt",
         s_values=(1,),
@@ -192,7 +181,7 @@ FAMILIES = [
         func_prefix="dw1d_dW_causal_f32_slice",
         header="../kernels/bwd/dw_1d_f32_back.cuh",
         cwalk="dispatch_dW_f32_r_cwalk",
-        cwalk_extra=["16", "DW1D_C_MIN", "DW1D_C_MAX", "true"],
+        cwalk_extra=["16", "true"],
         params=[("const float *", "x"), ("const float *", "v"), ("float *", "dW")],
         mt_name="dispatch_dW_f32_r_causal_mt",
         s_values=(1,),
@@ -239,7 +228,7 @@ FAMILIES = [
         func_prefix="dw1d_dX_causal_h2_slice",
         header="../kernels/bwd/dw_1d_half_back.cuh",
         cwalk="dispatch_dX_h2_cwalk",
-        cwalk_extra=["DW1D_C_MIN", "DW1D_C_MAX", "true"],
+        cwalk_extra=["true"],
         params=[("const half *", "w"), ("const half *", "v"), ("half *", "dX")],
         mt_name="dispatch_dX_h2_causal_mt",
         s_values=(1,),
@@ -250,7 +239,7 @@ FAMILIES = [
         func_prefix="dw1d_dW_causal_h2_slice",
         header="../kernels/bwd/dw_1d_half_back.cuh",
         cwalk="dispatch_dW_h2_r_cwalk",
-        cwalk_extra=["16", "DW1D_C_MIN", "DW1D_C_MAX", "true"],
+        cwalk_extra=["16", "true"],
         params=[("const half *", "x"), ("const half *", "v"), ("float *", "dW")],
         mt_name="dispatch_dW_h2_r_causal_mt",
         s_values=(1,),
@@ -348,10 +337,8 @@ def _activation_families(
         for fam in families:
             prefix, dtype = fam.key.rsplit("_", 1)
             extra = list(fam.cwalk_extra)
-            if "DW1D_C_MIN" not in extra:
-                extra.extend(["DW1D_C_MIN", "DW1D_C_MAX"])
-                if not fam.key.startswith("back_fused_"):
-                    extra.append("false")
+            if not fam.key.startswith("back_fused_") and "true" not in extra:
+                extra.append("false")
             if dtype in ("h2", "bf16"):
                 extra.append("half" if dtype == "h2" else "__nv_bfloat16")
             extra.append(f"Dw1dActivation::{activation.capitalize()}")
@@ -443,9 +430,6 @@ def gen_config_header(
         + "#pragma once\n\n"
         + f"#ifndef DW1D_K_MIN\n#define DW1D_K_MIN {config.k_min}\n#endif\n\n"
         + f"#ifndef DW1D_K_MAX\n#define DW1D_K_MAX {config.k_max}\n#endif\n\n"
-        + f"#ifndef DW1D_C_MIN\n#define DW1D_C_MIN {config.c_min}\n#endif\n\n"
-        + f"#ifndef DW1D_C_STEP\n#define DW1D_C_STEP {config.c_step}\n#endif\n\n"
-        + f"#ifndef DW1D_C_MAX\n#define DW1D_C_MAX {config.c_max}\n#endif\n\n"
         + "// dtype build filter (DW1D_DTYPES): gates op registration + dispatch in the\n"
         + "// extension TU; slices are filtered at generation time instead.\n"
         + f"#define DW1D_DTYPES_F32 {1 if 'f32' in dtypes else 0}\n"
@@ -538,7 +522,7 @@ def gen_router_header(families: list[Family], out_name: str, config) -> pathlib.
         )
         lines.append(
             "    if (!dw1d_channels_supported(c))\n"
-            '        throw std::invalid_argument("channel count not included in this build");\n'
+            '        throw std::invalid_argument("C must be 3 or an even integer >= 2");\n'
         )
         if fam.activation == "none":
             lines.append("    switch (activation)\n    {\n")
@@ -631,30 +615,6 @@ def parse_args() -> argparse.Namespace:
         help="Maximum number of K values per translation unit",
     )
     parser.add_argument(
-        "--c-min",
-        "--c_min",
-        dest="c_min",
-        type=int,
-        default=None,
-        help="Minimum regular channels, a multiple of 32; C=3 is always included (default DW1D_C_MIN env or 32)",
-    )
-    parser.add_argument(
-        "--c-step",
-        "--c_step",
-        dest="c_step",
-        type=int,
-        default=32,
-        help="Channel step (multiple of 32)",
-    )
-    parser.add_argument(
-        "--c-max",
-        "--c_max",
-        dest="c_max",
-        type=int,
-        default=128,
-        help="Maximum channels (multiple of 32)",
-    )
-    parser.add_argument(
         "--s-values",
         "--s_values",
         dest="s_values",
@@ -688,14 +648,11 @@ def parse_args() -> argparse.Namespace:
 def main(
     k_min: int = 2,
     k_max: int = 128,
-    c_step: int = 32,
-    c_max: int = 128,
     s_values: list[int] | None = None,
     k_bucket_size: int = 8,
     dtypes: list[str] | None = None,
     activations: list[str] | None = None,
     causal: bool = True,
-    c_min: int = 32,
     k_values: list[int] | None = None,
 ) -> None:
     if s_values is None:
@@ -707,9 +664,6 @@ def main(
     config = BuildConfig(
         k_min=k_min,
         k_max=k_max,
-        c_step=c_step,
-        c_max=c_max,
-        c_min=c_min,
         s_values=s_values,
         k_bucket_size=k_bucket_size,
         k_values=k_values,
@@ -740,7 +694,7 @@ def main(
     gen_router_header(back_h2, "dw_1d_back_slices_h2.gen.cuh", config)
     print(
         f"generated dw_1d_config.gen.cuh + {len(written)} slice files + 3 router headers "
-        f"(k_min={k_min}, k_max={k_max}, k_values={config.k_values}, c_min={c_min}, c_step={c_step}, c_max={c_max}, "
+        f"(k_min={k_min}, k_max={k_max}, k_values={config.k_values}, "
         f"s_values={s_values}, k_bucket_size={k_bucket_size}, dtypes={dtypes}, activations={activations}, causal={causal})"
     )
 
@@ -749,9 +703,6 @@ if __name__ == "__main__":
     import os as _os
 
     args = parse_args()
-    c_min = args.c_min
-    if c_min is None:
-        c_min = int(_os.environ.get("DW1D_C_MIN", "32"))
     dtypes = args.dtypes
     if dtypes is None:
         dtypes = _parse_dtypes(_os.environ.get("DW1D_DTYPES", "f32 fp16 bf16")).copy()
@@ -770,9 +721,6 @@ if __name__ == "__main__":
     main(
         k_min=args.k_min,
         k_max=args.k_max,
-        c_step=args.c_step,
-        c_max=args.c_max,
-        c_min=c_min,
         s_values=s_values,
         k_bucket_size=args.k_bucket_size,
         dtypes=dtypes,

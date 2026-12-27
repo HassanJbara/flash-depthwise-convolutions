@@ -137,8 +137,7 @@ using Dw1dFusedBackwardResult =
 
 static void dw1d_check_channels(int channels) {
   STD_TORCH_CHECK(dw1d_channels_supported(channels),
-                  "C must be 3 or follow the compiled channel range: ",
-                  DW1D_C_MIN, " + n * ", DW1D_C_STEP, " up to ", DW1D_C_MAX);
+                  "C must be 3 or an even integer >= 2, got ", channels);
 }
 
 static Dw1dAxis dw1d_parse_axis(int axis, int64_t ndim) {

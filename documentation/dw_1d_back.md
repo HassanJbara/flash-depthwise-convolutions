@@ -73,11 +73,12 @@ backward. Generated `_relu_mt` / `_silu_mt` routers are available when selected 
 and the existing PyTorch backward operators receive saved preactivation from
 registered autograd. `None` continues to use the original gradient path.
 
-The fp32 and fp16/bf16 standalone backward and transposed operations support C=3 in addition to
-the 32-step channel walk. Small K uses a fused dX+dW kernel; large K uses separate dX and dW
-kernels. The scalar fp16/bf16 C=3 path accumulates dW in fp32 before casting, while C=32+ keeps
-its packed channel-pair path. Fused W->H C=3 backward reuses these per-axis passes over slabs.
-For a narrow C=3 check, build with `DW1D_K_MIN=9 DW1D_K_MAX=9 DW1D_C_MAX=3` and
+The fp32 and fp16/bf16 standalone backward and transposed operations support C=3 and any even
+channel count >= 2 at runtime. Small K uses a fused dX+dW kernel; large K uses separate dX and dW
+kernels. The scalar fp16/bf16 C=3 path accumulates dW in fp32 before casting, while even C uses
+its packed channel-pair path (`Tail=false` for multiples of 32, `Tail=true` otherwise). Fused W->H
+backward reuses these per-axis passes over slabs.
+For a narrow check, build with `DW1D_K_MIN=9 DW1D_K_MAX=9` and
 `DW1D_S_VALUES=2`; repeat at K=63 for the separate dX/dW path. See `dw_1d.md` for the
 full incremental build command.
 
