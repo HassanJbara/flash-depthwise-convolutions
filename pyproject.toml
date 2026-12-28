@@ -1,11 +1,23 @@
 [build-system]
-requires = ["setuptools>=68", "wheel", "ninja", "torch>=2.0"]
+requires = ["setuptools>=77", "wheel", "ninja", "torch>=2.10"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "flash-depthwise"
 version = "0.1.0"
 description = "Fast CUDA depthwise convolution kernels for PyTorch"
-# readme = "README.md"
-requires-python = ">=3.8"
-dependencies = ["torch>=2.0"]
+readme = "README.md"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["torch>=2.10"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+bench = ["matplotlib"]
+
+[project.urls]
+Repository = "https://github.com/HassanJbara/flash-depthwise-convolutions"
+
+[tool.setuptools]
+packages = ["flash_depthwise"]
