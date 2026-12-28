@@ -139,9 +139,8 @@ template <typename E> struct Dw1dFp32GradBuf {
         cudaMemsetAsync(dbias, 0, (size_t)channels * sizeof(float), stream);
     } else {
       const int64_t total = weight_count + (dbias_out ? channels : 0);
-      scratch = torch::stable::empty({total},
-                                     torch::headeronly::ScalarType::Float,
-                                     std::nullopt, device);
+      scratch = torch::stable::empty(
+          {total}, torch::headeronly::ScalarType::Float, std::nullopt, device);
       dW = dw1d_mptr<float>(*scratch);
       cudaMemsetAsync(dW, 0, (size_t)total * sizeof(float), stream);
       dbias = dbias_out ? dW + weight_count : nullptr;
@@ -653,14 +652,14 @@ static Dw1dFusedBackwardResult dw_1d_fused_back_cuda(
                             dbias_h ? dw1d_mptr<E>(*dbias_h) : nullptr, K, C,
                             x_contig.device(), stream);
 
-  route_fused_wh_back<E>(
-      C, p, K, (int)stride_w, (int)stride_h, dw1d_cptr<E>(x_contig),
-      dw1d_cptr<E>(w_w_contig), dw1d_cptr<E>(w_h_contig),
-      dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX), grad_w.dW, grad_h.dW,
-      dw1d_mptr<E>(mid), dw1d_mptr<E>(dmid), stream, SB, act,
-      state ? dw1d_cptr<E>(*state) : nullptr,
-      bias_w_contig ? dw1d_cptr<E>(*bias_w_contig) : nullptr, grad_w.dbias,
-      grad_h.dbias);
+  route_fused_wh_back<E>(C, p, K, (int)stride_w, (int)stride_h,
+                         dw1d_cptr<E>(x_contig), dw1d_cptr<E>(w_w_contig),
+                         dw1d_cptr<E>(w_h_contig), dw1d_cptr<E>(grad_contig),
+                         dw1d_mptr<E>(dX), grad_w.dW, grad_h.dW,
+                         dw1d_mptr<E>(mid), dw1d_mptr<E>(dmid), stream, SB, act,
+                         state ? dw1d_cptr<E>(*state) : nullptr,
+                         bias_w_contig ? dw1d_cptr<E>(*bias_w_contig) : nullptr,
+                         grad_w.dbias, grad_h.dbias);
   grad_w.flush();
   grad_h.flush();
   return {dX, dW_w, dW_h, dbias_w, dbias_h};

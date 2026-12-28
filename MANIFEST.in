@@ -1,6 +1,6 @@
 include gen_slices.py
 include LICENSE README.md
-recursive-include csrc *.cu *.cuh
+recursive-include csrc *.cu
 recursive-include kernels *.cuh
 global-exclude *.gen.cuh
 prune slices
