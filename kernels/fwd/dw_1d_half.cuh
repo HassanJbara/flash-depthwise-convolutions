@@ -236,8 +236,8 @@ static void dispatch_smem_scalar_c3(int k, const E *x, const E *w, E *o, Dw1dExt
 
 template <int C, int DBF, int S, int G = GVAL, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, typename E, bool Causal = false,
           Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_smem_pipe_h2_dbf(int k, const E *x, const E *w, E *o, Dw1dExtents e,
-                                      cudaStream_t stream = 0, E *preactivation = nullptr, const E *bias = nullptr)
+static void dispatch_smem_pipe_h2_kwalk(int k, const E *x, const E *w, E *o, Dw1dExtents e,
+                                        cudaStream_t stream = 0, E *preactivation = nullptr, const E *bias = nullptr)
 {
     if constexpr (K <= Khi)
     {
@@ -267,25 +267,25 @@ static void dispatch_smem_pipe_h2_dbf(int k, const E *x, const E *w, E *o, Dw1dE
         }
         else
         {
-            dispatch_smem_pipe_h2_dbf<C, DBF, S, G, K + 1, Khi, E, Causal, Activation>(k, x, w, o, e, stream, preactivation, bias);
+            dispatch_smem_pipe_h2_kwalk<C, DBF, S, G, K + 1, Khi, E, Causal, Activation>(k, x, w, o, e, stream, preactivation, bias);
         }
     }
 }
 
 template <int C, int Klo, int Khi, int S, int G = GVAL, int DBF = 1, int DBFhi = TX, typename E, bool Causal = false,
           Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_smem_pipe_h2_c(int dbf, int k, const E *x, const E *w, E *o, Dw1dExtents e,
-                                    cudaStream_t stream = 0, E *preactivation = nullptr, const E *bias = nullptr)
+static void dispatch_smem_pipe_h2_dbfwalk(int dbf, int k, const E *x, const E *w, E *o, Dw1dExtents e,
+                                          cudaStream_t stream = 0, E *preactivation = nullptr, const E *bias = nullptr)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
         {
-            dispatch_smem_pipe_h2_dbf<C, DBF, S, G, Klo, Khi, E, Causal, Activation>(k, x, w, o, e, stream, preactivation, bias);
+            dispatch_smem_pipe_h2_kwalk<C, DBF, S, G, Klo, Khi, E, Causal, Activation>(k, x, w, o, e, stream, preactivation, bias);
         }
         else
         {
-            dispatch_smem_pipe_h2_c<C, Klo, Khi, S, G, DBF + 1, DBFhi, E, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
+            dispatch_smem_pipe_h2_dbfwalk<C, Klo, Khi, S, G, DBF + 1, DBFhi, E, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
         }
     }
 }
@@ -306,7 +306,7 @@ static void dispatch_smem_pipe_h2_cwalk(int c, int k, const E *x, const E *w, E 
         if (c == C)
         {
             const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
-            dispatch_smem_pipe_h2_c<C, Klo, Khi, S, G, 1, TX, E, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
+            dispatch_smem_pipe_h2_dbfwalk<C, Klo, Khi, S, G, 1, TX, E, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
         }
         else
         {

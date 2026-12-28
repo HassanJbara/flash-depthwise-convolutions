@@ -3,10 +3,13 @@
 // Host-side slice routers (included by the PyTorch extension, never by the
 // per-slice kernel TUs under slices/).
 //
+// All routers are allocation-free: callers supply any scratch workspaces
+// (slab intermediates `mid`/`dmid` and zeroed FP32 `dW`/`dbias` accumulators).
+//
 // The generated *.gen.cuh headers declare the compiled slice entrypoints and
 // their runtime (stride, K-bucket) *_mt routers. Built on top of them:
-//   - route_back<E>: single-axis backward accumulating dW/dbias into a
-//     caller-owned, pre-zeroed FP32 buffer (choosing fused dX+dW vs separate
+//   - route_back<E>: single-axis backward accumulating dW/dbias into
+//     caller-owned, pre-zeroed FP32 buffers (choosing fused dX+dW vs separate
 //     dX + dW by K).
 //   - route_fused_wh<E> / route_fused_wh_back<E>: separable W->H
 //     convolution over L2-resident slabs of SB planes.
@@ -27,17 +30,6 @@
 #endif
 #ifndef DW1D_BACK_H2_FUSED_KHI
 #define DW1D_BACK_H2_FUSED_KHI 128
-#endif
-
-// Stream-ordered scratch allocator for the slab intermediates (mid/dmid, dW
-// staging). Defaults to cudaMallocAsync; the PyTorch extension overrides it
-// with the caching allocator, because the default async pool (release threshold
-// 0) unmaps its memory at every sync, which made each fused call re-map up to
-// SB planes of scratch (~1.5 ms for a 512 MB slab on A100).
-#ifndef DW1D_SCRATCH_ALLOC
-#define DW1D_SCRATCH_ALLOC(pp, bytes, stream)                                  \
-  cudaMallocAsync((pp), (bytes), (stream))
-#define DW1D_SCRATCH_FREE(p, stream) cudaFreeAsync((p), (stream))
 #endif
 
 // Per-axis stride makes the three planes different sizes:
@@ -66,58 +58,6 @@ dw1d_fused_planes(int c, const int *spatial, int rank, int sw, int sh, int N) {
   p.out = (size_t)p.Hout * p.Wout * c;
   return p;
 }
-
-// Zeroed FP32 accumulator for (dW, optional dbias). For float it aliases the
-// caller's output buffers directly; for 16-bit it allocates FP32 scratch,
-// down-casts on flush(), and frees on scope exit.
-template <typename E> struct Dw1dFp32GradBuf {
-  float *dW = nullptr;
-  float *dbias = nullptr;
-  E *out_dW;
-  E *out_dbias;
-  long long weight_count;
-  int channels;
-  cudaStream_t stream;
-
-  Dw1dFp32GradBuf(E *dW_out, E *dbias_out, int k, int c, cudaStream_t s)
-      : out_dW(dW_out), out_dbias(dbias_out), weight_count((long long)k * c),
-        channels(c), stream(s) {
-    if constexpr (std::is_same_v<E, float>) {
-      dW = dW_out;
-      dbias = dbias_out;
-      cudaMemsetAsync(dW, 0, (size_t)weight_count * sizeof(float), stream);
-      if (dbias)
-        cudaMemsetAsync(dbias, 0, (size_t)channels * sizeof(float), stream);
-    } else {
-      const long long total = weight_count + (dbias_out ? channels : 0);
-      DW1D_SCRATCH_ALLOC(&dW, (size_t)total * sizeof(float), stream);
-      cudaMemsetAsync(dW, 0, (size_t)total * sizeof(float), stream);
-      dbias = dbias_out ? dW + weight_count : nullptr;
-    }
-  }
-
-  Dw1dFp32GradBuf(const Dw1dFp32GradBuf &) = delete;
-  Dw1dFp32GradBuf &operator=(const Dw1dFp32GradBuf &) = delete;
-
-  void flush() {
-    if constexpr (!std::is_same_v<E, float>) {
-      const long long total = weight_count + (out_dbias ? channels : 0);
-      if (out_dbias)
-        dw1d_cast_gradients<<<(int)((total + 255) / 256), 256, 0, stream>>>(
-            dW, out_dW, weight_count, out_dbias, channels);
-      else
-        dw1d_cast_f32_to<<<(int)((weight_count + 255) / 256), 256, 0, stream>>>(
-            dW, out_dW, weight_count);
-    }
-  }
-
-  ~Dw1dFp32GradBuf() {
-    if constexpr (!std::is_same_v<E, float>) {
-      if (dW)
-        DW1D_SCRATCH_FREE(dW, stream);
-    }
-  }
-};
 
 // Single-axis backward: writes dX and accumulates dW (and optional dbias) into
 // caller-owned, already-zeroed FP32 buffers via atomicAdd.
@@ -157,22 +97,18 @@ route_back(int c, const int *spatial, int rank, int k, const E *x, const E *w,
 }
 
 // Fused W->H forward over L2-resident slabs of SB planes.
-// Runs W-conv into a reused slab buffer `mid`, then H-conv into `out`.
+// Caller provides `mid` with at least `min(p.Neff, SB) * p.mid` elements.
 template <typename E>
 static inline void
-route_fused_wh(int c, const int *spatial, int rank, int k, int sw, int sh,
-               const E *x, const E *w_w, const E *w_h, E *out, int N,
+route_fused_wh(int c, const Dw1dFusedPlanes &p, int k, int sw, int sh,
+               const E *x, const E *w_w, const E *w_h, E *out, E *mid,
                cudaStream_t stream = 0, int SB = 4,
                Dw1dActivation activation = Dw1dActivation::None,
                E *preactivation = nullptr, const E *bias_w = nullptr,
                const E *bias_h = nullptr) {
-  const Dw1dFusedPlanes p = dw1d_fused_planes(c, spatial, rank, sw, sh, N);
   const int spIn[2] = {p.H, p.W};
   const int spMid[2] = {p.H, p.Wout};
-  const int slab = p.Neff < SB ? (int)p.Neff : SB;
 
-  E *mid = nullptr;
-  DW1D_SCRATCH_ALLOC(&mid, (size_t)slab * p.mid * sizeof(E), stream);
   for (long long s = 0; s < p.Neff; s += SB) {
     const int nb = (int)((p.Neff - s < SB) ? (p.Neff - s) : SB);
     const E *xs = x + (size_t)s * p.in;
@@ -195,32 +131,24 @@ route_fused_wh(int c, const int *spatial, int rank, int k, int sw, int sh,
 #endif
     }
   }
-  DW1D_SCRATCH_FREE(mid, stream);
 }
 
 // Fused W->H backward over L2-resident slabs of SB planes.
 // Recomputes mid = conv_W(x, w_w) per slab, runs H-backward into (dmid, dW_h),
-// then W-backward into (dx, dW_w). For 16-bit types, dW/dbias accumulate in
-// FP32 across slabs and are cast to E once at the end.
+// then W-backward into (dx, dW_w). Caller provides `mid`/`dmid` (each with at
+// least `min(p.Neff, SB) * p.mid` elements) and pre-zeroed FP32 accumulators
+// `dw_w`/`dw_h` (and optional `dbias_w`/`dbias_h`).
 template <typename E>
 static inline void
-route_fused_wh_back(int c, const int *spatial, int rank, int k, int sw, int sh,
+route_fused_wh_back(int c, const Dw1dFusedPlanes &p, int k, int sw, int sh,
                     const E *x, const E *w_w, const E *w_h, const E *dout,
-                    E *dx, E *dw_w, E *dw_h, int N, cudaStream_t stream = 0,
-                    int SB = 4,
+                    E *dx, float *dw_w, float *dw_h, E *mid, E *dmid,
+                    cudaStream_t stream = 0, int SB = 4,
                     Dw1dActivation activation = Dw1dActivation::None,
                     const E *preactivation = nullptr, const E *bias_w = nullptr,
-                    E *dbias_w = nullptr, E *dbias_h = nullptr) {
-  const Dw1dFusedPlanes p = dw1d_fused_planes(c, spatial, rank, sw, sh, N);
+                    float *dbias_w = nullptr, float *dbias_h = nullptr) {
   const int spIn[2] = {p.H, p.W};
   const int spMid[2] = {p.H, p.Wout};
-  const int slab = p.Neff < SB ? (int)p.Neff : SB;
-  E *mid = nullptr, *dmid = nullptr;
-  DW1D_SCRATCH_ALLOC(&mid, (size_t)slab * p.mid * sizeof(E), stream);
-  DW1D_SCRATCH_ALLOC(&dmid, (size_t)slab * p.mid * sizeof(E), stream);
-
-  Dw1dFp32GradBuf<E> grad_w(dw_w, dbias_w, k, c, stream);
-  Dw1dFp32GradBuf<E> grad_h(dw_h, dbias_h, k, c, stream);
 
   for (long long s = 0; s < p.Neff; s += SB) {
     const int nb = (int)((p.Neff - s < SB) ? (p.Neff - s) : SB);
@@ -241,14 +169,9 @@ route_fused_wh_back(int c, const int *spatial, int rank, int k, int sw, int sh,
                                bias_w);
 #endif
     }
-    route_back<E>(c, spMid, 2, k, mid, w_h, dmid, grad_h.dW, douts, nb, stream,
-                  Dw1dAxis::H, sh, activation, saved, grad_h.dbias);
-    route_back<E>(c, spIn, 2, k, xs, w_w, dxs, grad_w.dW, dmid, nb, stream,
-                  Dw1dAxis::W, sw, Dw1dActivation::None, nullptr, grad_w.dbias);
+    route_back<E>(c, spMid, 2, k, mid, w_h, dmid, dw_h, douts, nb, stream,
+                  Dw1dAxis::H, sh, activation, saved, dbias_h);
+    route_back<E>(c, spIn, 2, k, xs, w_w, dxs, dw_w, dmid, nb, stream,
+                  Dw1dAxis::W, sw, Dw1dActivation::None, nullptr, dbias_w);
   }
-
-  grad_w.flush();
-  grad_h.flush();
-  DW1D_SCRATCH_FREE(mid, stream);
-  DW1D_SCRATCH_FREE(dmid, stream);
 }

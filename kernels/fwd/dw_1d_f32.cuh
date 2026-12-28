@@ -137,8 +137,8 @@ __global__ void dw1d_f32(const float *__restrict__ x, const float *__restrict__ 
 
 template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX, bool Causal = false,
           Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_smem_f32_dbf(int k, const float *x, const float *w, float *o, Dw1dExtents e,
-                                  cudaStream_t stream = 0, float *preactivation = nullptr, const float *bias = nullptr)
+static void dispatch_smem_f32_kwalk(int k, const float *x, const float *w, float *o, Dw1dExtents e,
+                                    cudaStream_t stream = 0, float *preactivation = nullptr, const float *bias = nullptr)
 {
     if constexpr (K <= Khi)
     {
@@ -157,22 +157,22 @@ static void dispatch_smem_f32_dbf(int k, const float *x, const float *w, float *
                 dw1d_f32<K, RX, CBF, DBF, S, false, ROWS, Causal, Activation><<<g, b, 0, stream>>>(x, w, o, C, e.dwork, e.dout, e.t, e.lines, preactivation, bias);
         }
         else
-            dispatch_smem_f32_dbf<C, DBF, S, K + 1, Khi, Causal, Activation>(k, x, w, o, e, stream, preactivation, bias);
+            dispatch_smem_f32_kwalk<C, DBF, S, K + 1, Khi, Causal, Activation>(k, x, w, o, e, stream, preactivation, bias);
     }
 }
 
 // Walk DBF in [1, TX]; the runtime dbf = dw1d_dbf(dout, dw1d_rx_for_s(S)) selects the specialization.
 template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX, bool Causal = false,
           Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_smem_f32_c(int dbf, int k, const float *x, const float *w, float *o, Dw1dExtents e,
-                                cudaStream_t stream = 0, float *preactivation = nullptr, const float *bias = nullptr)
+static void dispatch_smem_f32_dbfwalk(int dbf, int k, const float *x, const float *w, float *o, Dw1dExtents e,
+                                      cudaStream_t stream = 0, float *preactivation = nullptr, const float *bias = nullptr)
 {
     if constexpr (DBF <= DBFhi)
     {
         if (dbf == DBF)
-            dispatch_smem_f32_dbf<C, DBF, S, Klo, Khi, Causal, Activation>(k, x, w, o, e, stream, preactivation, bias);
+            dispatch_smem_f32_kwalk<C, DBF, S, Klo, Khi, Causal, Activation>(k, x, w, o, e, stream, preactivation, bias);
         else
-            dispatch_smem_f32_c<C, Klo, Khi, S, DBF + 1, DBFhi, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
+            dispatch_smem_f32_dbfwalk<C, Klo, Khi, S, DBF + 1, DBFhi, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
     }
 }
 
@@ -185,7 +185,7 @@ static void dispatch_smem_f32_cwalk(int c, int k, const float *x, const float *w
     if (c == 3)
     {
         const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
-        dispatch_smem_f32_c<3, Klo, Khi, S, 1, TX, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
+        dispatch_smem_f32_dbfwalk<3, Klo, Khi, S, 1, TX, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
         return;
     }
     if constexpr (C <= Chi)
@@ -193,7 +193,7 @@ static void dispatch_smem_f32_cwalk(int c, int k, const float *x, const float *w
         if (c == C)
         {
             const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
-            dispatch_smem_f32_c<C, Klo, Khi, S, 1, TX, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
+            dispatch_smem_f32_dbfwalk<C, Klo, Khi, S, 1, TX, Causal, Activation>(dbf, k, x, w, o, e, stream, preactivation, bias);
         }
         else
             dispatch_smem_f32_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi, Causal, Activation>(c, k, x, w, o, e, stream, preactivation, bias);

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../common.cuh"
-#include "dw_1d_half_back.cuh"
+#include "dw_1d_c3_back.cuh"
 
 // ---- A) fused dX + dW (one pass, small K) — h2 I/O, float2 accum ------------
 // v-window-only decomposition (no x-halo, x read as a per-thread register),
@@ -366,11 +366,11 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4)) __global__
 
 template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX,
           typename E, Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_fused_back_h2(int k, const E *x, const E *w, const E *v,
-                                   float *dW, E *dX, Dw1dExtents e,
-                                   cudaStream_t stream = 0,
-                                   const E *preactivation = nullptr,
-                                   float *dbias = nullptr) {
+static void dispatch_fused_back_h2_kwalk(int k, const E *x, const E *w,
+                                         const E *v, float *dW, E *dX,
+                                         Dw1dExtents e, cudaStream_t stream = 0,
+                                         const E *preactivation = nullptr,
+                                         float *dbias = nullptr) {
   if constexpr (K <= Khi) {
     if (k == K) {
       constexpr int RX = dw1d_rx_for_s(S);
@@ -426,7 +426,7 @@ static void dispatch_fused_back_h2(int k, const E *x, const E *w, const E *v,
                                      G, preactivation, dbias);
       }
     } else
-      dispatch_fused_back_h2<C, DBF, S, K + 1, Khi, E, Activation>(
+      dispatch_fused_back_h2_kwalk<C, DBF, S, K + 1, Khi, E, Activation>(
           k, x, w, v, dW, dX, e, stream, preactivation, dbias);
   }
 }
@@ -435,18 +435,20 @@ static void dispatch_fused_back_h2(int k, const E *x, const E *w, const E *v,
 // backward side)
 template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX,
           typename E, Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_fused_back_h2_c(int dbf, int k, const E *x, const E *w,
-                                     const E *v, float *dW, E *dX,
-                                     Dw1dExtents e, cudaStream_t stream = 0,
-                                     const E *preactivation = nullptr,
-                                     float *dbias = nullptr) {
+static void dispatch_fused_back_h2_dbfwalk(int dbf, int k, const E *x,
+                                           const E *w, const E *v, float *dW,
+                                           E *dX, Dw1dExtents e,
+                                           cudaStream_t stream = 0,
+                                           const E *preactivation = nullptr,
+                                           float *dbias = nullptr) {
   if constexpr (DBF <= DBFhi) {
     if (dbf == DBF)
-      dispatch_fused_back_h2<C, DBF, S, Klo, Khi, E, Activation>(
+      dispatch_fused_back_h2_kwalk<C, DBF, S, Klo, Khi, E, Activation>(
           k, x, w, v, dW, dX, e, stream, preactivation, dbias);
     else
-      dispatch_fused_back_h2_c<C, Klo, Khi, S, DBF + 1, DBFhi, E, Activation>(
-          dbf, k, x, w, v, dW, dX, e, stream, preactivation, dbias);
+      dispatch_fused_back_h2_dbfwalk<C, Klo, Khi, S, DBF + 1, DBFhi, E,
+                                     Activation>(dbf, k, x, w, v, dW, dX, e,
+                                                 stream, preactivation, dbias);
   }
 }
 
@@ -467,7 +469,7 @@ static void dispatch_fused_back_h2_cwalk(int c, int k, const E *x, const E *w,
   if constexpr (C <= Chi) {
     if (c == C) {
       const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
-      dispatch_fused_back_h2_c<C, Klo, Khi, S, 1, TX, E, Activation>(
+      dispatch_fused_back_h2_dbfwalk<C, Klo, Khi, S, 1, TX, E, Activation>(
           dbf, k, x, w, v, dW, dX, e, stream, preactivation, dbias);
     } else
       dispatch_fused_back_h2_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi, E,

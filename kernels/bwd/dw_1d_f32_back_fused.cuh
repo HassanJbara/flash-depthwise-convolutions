@@ -326,11 +326,11 @@ __launch_bounds__(CB *DBT, (CB * DBT > 256 ? 1 : 4)) __global__
 // dw_1d.cuh) --------
 template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX,
           Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_fused_back_f32(int k, const float *x, const float *w,
-                                    const float *v, float *dW, float *dX,
-                                    Dw1dExtents e, cudaStream_t stream = 0,
-                                    const float *preactivation = nullptr,
-                                    float *dbias = nullptr) {
+static void dispatch_fused_back_f32_kwalk(int k, const float *x, const float *w,
+                                          const float *v, float *dW, float *dX,
+                                          Dw1dExtents e, cudaStream_t stream = 0,
+                                          const float *preactivation = nullptr,
+                                          float *dbias = nullptr) {
   if constexpr (K <= Khi) {
     if (k == K) {
       constexpr int RX = dw1d_rx_for_s(S);
@@ -385,7 +385,7 @@ static void dispatch_fused_back_f32(int k, const float *x, const float *w,
                                      G, preactivation, dbias);
       }
     } else
-      dispatch_fused_back_f32<C, DBF, S, K + 1, Khi, Activation>(
+      dispatch_fused_back_f32_kwalk<C, DBF, S, K + 1, Khi, Activation>(
           k, x, w, v, dW, dX, e, stream, preactivation, dbias);
   }
 }
@@ -393,22 +393,21 @@ static void dispatch_fused_back_f32(int k, const float *x, const float *w,
 // -- fused (dX + dW in one pass) --
 // D is NOT a template parameter (that would need ~126 instantiations); instead
 // walk the per-block tile count DBF = dw1d_dbf(Dout, RX) in [1, TX] and pass D
-// as a runtime arg, exactly like the forward dispatch_smem_f32_c. grid.y is
-// ceil-divided so any D is covered.
+// as a runtime arg, exactly like the forward dispatch_smem_f32_dbfwalk. grid.y
+// is ceil-divided so any D is covered.
 template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX,
           Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_fused_back_f32_c(int dbf, int k, const float *x,
-                                      const float *w, const float *v, float *dW,
-                                      float *dX, Dw1dExtents e,
-                                      cudaStream_t stream = 0,
-                                      const float *preactivation = nullptr,
-                                      float *dbias = nullptr) {
+static void dispatch_fused_back_f32_dbfwalk(
+    int dbf, int k, const float *x, const float *w, const float *v, float *dW,
+    float *dX, Dw1dExtents e, cudaStream_t stream = 0,
+    const float *preactivation = nullptr, float *dbias = nullptr) {
   if constexpr (DBF <= DBFhi) {
     if (dbf == DBF)
-      dispatch_fused_back_f32<C, DBF, S, Klo, Khi, Activation>(
+      dispatch_fused_back_f32_kwalk<C, DBF, S, Klo, Khi, Activation>(
           k, x, w, v, dW, dX, e, stream, preactivation, dbias);
     else
-      dispatch_fused_back_f32_c<C, Klo, Khi, S, DBF + 1, DBFhi, Activation>(
+      dispatch_fused_back_f32_dbfwalk<C, Klo, Khi, S, DBF + 1, DBFhi,
+                                      Activation>(
           dbf, k, x, w, v, dW, dX, e, stream, preactivation, dbias);
   }
 }
@@ -425,7 +424,7 @@ static void dispatch_fused_back_f32_cwalk(int c, int k, const float *x,
                                           float *dbias = nullptr) {
   if (c == 3) {
     const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
-    dispatch_fused_back_f32_c<3, Klo, Khi, S, 1, TX, Activation>(
+    dispatch_fused_back_f32_dbfwalk<3, Klo, Khi, S, 1, TX, Activation>(
         dbf, k, x, w, v, dW, dX, e, stream, preactivation, dbias);
     return;
   }
@@ -436,7 +435,7 @@ static void dispatch_fused_back_f32_cwalk(int c, int k, const float *x,
       // by ~S x). A100 policy: cap DBF at 8 for K <= DW1D_BACK_DBF8_KMAX
       // (dw1d_back_dbf_for).
       const int dbf = dw1d_back_dbf_for(e.dwork, dw1d_rx_for_s(S), k);
-      dispatch_fused_back_f32_c<C, Klo, Khi, S, 1, TX, Activation>(
+      dispatch_fused_back_f32_dbfwalk<C, Klo, Khi, S, 1, TX, Activation>(
           dbf, k, x, w, v, dW, dX, e, stream, preactivation, dbias);
     } else
       dispatch_fused_back_f32_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi,

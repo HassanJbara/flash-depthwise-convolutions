@@ -142,10 +142,11 @@ dw1d_dW_f32_r(const float *__restrict__ x, const float *__restrict__ v,
 template <int C, int DBF, int S, int KC = 16, int K = DW1D_K_MIN,
           int Khi = DW1D_K_MAX, bool Causal = false,
           Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW,
-                              Dw1dExtents e, cudaStream_t stream = 0,
-                              const float *preactivation = nullptr,
-                              float *dbias = nullptr) {
+static void dispatch_dW_f32_r_kwalk(int k, const float *x, const float *v,
+                                    float *dW, Dw1dExtents e,
+                                    cudaStream_t stream = 0,
+                                    const float *preactivation = nullptr,
+                                    float *dbias = nullptr) {
   if constexpr (K <= Khi) {
     if (k == K) {
       constexpr int RX = dw1d_rx_for_s(S);
@@ -186,7 +187,7 @@ static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW,
                                      dbias);
       }
     } else
-      dispatch_dW_f32_r<C, DBF, S, KC, K + 1, Khi, Causal, Activation>(
+      dispatch_dW_f32_r_kwalk<C, DBF, S, KC, K + 1, Khi, Causal, Activation>(
           k, x, v, dW, e, stream, preactivation, dbias);
   }
 }
@@ -196,19 +197,19 @@ static void dispatch_dW_f32_r(int k, const float *x, const float *v, float *dW,
 template <int C, int Klo, int Khi, int S, int KC = 16, int DBF = 1,
           int DBFhi = TX, bool Causal = false,
           Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_dW_f32_r_c(int dbf, int k, const float *x, const float *v,
-                                float *dW, Dw1dExtents e,
-                                cudaStream_t stream = 0,
-                                const float *preactivation = nullptr,
-                                float *dbias = nullptr) {
+static void dispatch_dW_f32_r_dbfwalk(int dbf, int k, const float *x,
+                                      const float *v, float *dW, Dw1dExtents e,
+                                      cudaStream_t stream = 0,
+                                      const float *preactivation = nullptr,
+                                      float *dbias = nullptr) {
   if constexpr (DBF <= DBFhi) {
     if (dbf == DBF)
-      dispatch_dW_f32_r<C, DBF, S, KC, Klo, Khi, Causal, Activation>(
+      dispatch_dW_f32_r_kwalk<C, DBF, S, KC, Klo, Khi, Causal, Activation>(
           k, x, v, dW, e, stream, preactivation, dbias);
     else
-      dispatch_dW_f32_r_c<C, Klo, Khi, S, KC, DBF + 1, DBFhi, Causal,
-                          Activation>(dbf, k, x, v, dW, e, stream,
-                                      preactivation, dbias);
+      dispatch_dW_f32_r_dbfwalk<C, Klo, Khi, S, KC, DBF + 1, DBFhi, Causal,
+                                Activation>(dbf, k, x, v, dW, e, stream,
+                                            preactivation, dbias);
   }
 }
 
@@ -224,14 +225,14 @@ static void dispatch_dW_f32_r_cwalk(int c, int k, const float *x,
                                     float *dbias = nullptr) {
   if (c == 3) {
     const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
-    dispatch_dW_f32_r_c<3, Klo, Khi, S, KC, 1, TX, Causal, Activation>(
+    dispatch_dW_f32_r_dbfwalk<3, Klo, Khi, S, KC, 1, TX, Causal, Activation>(
         dbf, k, x, v, dW, e, stream, preactivation, dbias);
     return;
   }
   if constexpr (C <= Chi) {
     if (c == C) {
       const int dbf = dw1d_dbf(e.dout, dw1d_rx_for_s(S));
-      dispatch_dW_f32_r_c<C, Klo, Khi, S, KC, 1, TX, Causal, Activation>(
+      dispatch_dW_f32_r_dbfwalk<C, Klo, Khi, S, KC, 1, TX, Causal, Activation>(
           dbf, k, x, v, dW, e, stream, preactivation, dbias);
     } else
       dispatch_dW_f32_r_cwalk<Klo, Khi, S, KC, C + DW1D_C_STEP, Chi, Causal,
@@ -347,9 +348,10 @@ __global__ void dw1d_dX_f32(const float *__restrict__ w,
 
 template <int C, int DBF, int S, int K = DW1D_K_MIN, int Khi = DW1D_K_MAX,
           bool Causal = false, Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_dX_f32(int k, const float *w, const float *v, float *dX,
-                            Dw1dExtents e, cudaStream_t stream = 0,
-                            const float *preactivation = nullptr) {
+static void dispatch_dX_f32_kwalk(int k, const float *w, const float *v,
+                                  float *dX, Dw1dExtents e,
+                                  cudaStream_t stream = 0,
+                                  const float *preactivation = nullptr) {
   if constexpr (K <= Khi) {
     if (k == K) {
       constexpr int RX = dw1d_rx_for_s(S);
@@ -365,23 +367,25 @@ static void dispatch_dX_f32(int k, const float *w, const float *v, float *dX,
         dw1d_dX_f32<K, RX, CBF, DBF, S, false, Causal, Activation>
             <<<g, b, 0, stream>>>(w, v, dX, C, D, Dout, e.t, preactivation);
     } else
-      dispatch_dX_f32<C, DBF, S, K + 1, Khi, Causal, Activation>(
+      dispatch_dX_f32_kwalk<C, DBF, S, K + 1, Khi, Causal, Activation>(
           k, w, v, dX, e, stream, preactivation);
   }
 }
 
 template <int C, int Klo, int Khi, int S, int DBF = 1, int DBFhi = TX,
           bool Causal = false, Dw1dActivation Activation = Dw1dActivation::None>
-static void dispatch_dX_f32_c(int dbf, int k, const float *w, const float *v,
-                              float *dX, Dw1dExtents e, cudaStream_t stream = 0,
-                              const float *preactivation = nullptr) {
+static void dispatch_dX_f32_dbfwalk(int dbf, int k, const float *w,
+                                    const float *v, float *dX, Dw1dExtents e,
+                                    cudaStream_t stream = 0,
+                                    const float *preactivation = nullptr) {
   if constexpr (DBF <= DBFhi) {
     if (dbf == DBF)
-      dispatch_dX_f32<C, DBF, S, Klo, Khi, Causal, Activation>(
+      dispatch_dX_f32_kwalk<C, DBF, S, Klo, Khi, Causal, Activation>(
           k, w, v, dX, e, stream, preactivation);
     else
-      dispatch_dX_f32_c<C, Klo, Khi, S, DBF + 1, DBFhi, Causal, Activation>(
-          dbf, k, w, v, dX, e, stream, preactivation);
+      dispatch_dX_f32_dbfwalk<C, Klo, Khi, S, DBF + 1, DBFhi, Causal,
+                              Activation>(dbf, k, w, v, dX, e, stream,
+                                          preactivation);
   }
 }
 
@@ -394,7 +398,7 @@ static void dispatch_dX_f32_cwalk(int c, int k, const float *w, const float *v,
                                   const float *preactivation = nullptr) {
   if (c == 3) {
     const int dbf = dw1d_dbf(e.dwork, dw1d_rx_for_s(S));
-    dispatch_dX_f32_c<3, Klo, Khi, S, 1, TX, Causal, Activation>(
+    dispatch_dX_f32_dbfwalk<3, Klo, Khi, S, 1, TX, Causal, Activation>(
         dbf, k, w, v, dX, e, stream, preactivation);
     return;
   }
@@ -405,7 +409,7 @@ static void dispatch_dX_f32_cwalk(int c, int k, const float *w, const float *v,
       // inflating grid.y). A100 policy: cap DBF at 8 for K <=
       // DW1D_BACK_DBF8_KMAX (dw1d_back_dbf_for).
       const int dbf = dw1d_back_dbf_for(e.dwork, dw1d_rx_for_s(S), k);
-      dispatch_dX_f32_c<C, Klo, Khi, S, 1, TX, Causal, Activation>(
+      dispatch_dX_f32_dbfwalk<C, Klo, Khi, S, 1, TX, Causal, Activation>(
           dbf, k, w, v, dX, e, stream, preactivation);
     } else
       dispatch_dX_f32_cwalk<Klo, Khi, S, C + DW1D_C_STEP, Chi, Causal,

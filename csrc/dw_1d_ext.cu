@@ -1,29 +1,21 @@
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDACachingAllocator.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#ifndef USE_CUDA
+#define USE_CUDA
+#endif
+#include <torch/csrc/stable/accelerator.h>
 #include <torch/csrc/stable/c/shim.h>
 #include <torch/csrc/stable/library.h>
 #include <torch/csrc/stable/ops.h>
 #include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/util/shim_utils.h>
 
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
-
-// Route scratch buffers through PyTorch's caching allocator (see
-// dw_1d_fused.cuh).
-template <class T>
-static inline void dw1d_scratch_alloc(T **p, size_t bytes,
-                                      cudaStream_t stream) {
-  *p = static_cast<T *>(
-      c10::cuda::CUDACachingAllocator::raw_alloc_with_stream(bytes, stream));
-}
-#define DW1D_SCRATCH_ALLOC(pp, bytes, stream)                                  \
-  dw1d_scratch_alloc((pp), (bytes), (stream))
-#define DW1D_SCRATCH_FREE(p, stream)                                           \
-  c10::cuda::CUDACachingAllocator::raw_delete((p))
+#include <vector>
 
 #include "../kernels/router.cuh"
 
@@ -73,15 +65,12 @@ static int dw1d_fused_sb(int device, long long plane_bytes) {
 template <typename E> struct Dw1dTorchType;
 template <> struct Dw1dTorchType<float> {
   static constexpr auto kType = torch::headeronly::ScalarType::Float;
-  using C10 = float;
 };
 template <> struct Dw1dTorchType<half> {
   static constexpr auto kType = torch::headeronly::ScalarType::Half;
-  using C10 = c10::Half;
 };
 template <> struct Dw1dTorchType<__nv_bfloat16> {
   static constexpr auto kType = torch::headeronly::ScalarType::BFloat16;
-  using C10 = c10::BFloat16;
 };
 
 template <typename E> struct Dw1dTypeTag {
@@ -111,14 +100,69 @@ static auto dw1d_dispatch_dtype(torch::headeronly::ScalarType dtype, Fn &&fn) {
 
 template <typename E>
 static inline const E *dw1d_cptr(const torch::stable::Tensor &t) {
-  return reinterpret_cast<const E *>(
-      t.const_data_ptr<typename Dw1dTorchType<E>::C10>());
+  return static_cast<const E *>(t.const_data_ptr());
 }
 
 template <typename E> static inline E *dw1d_mptr(torch::stable::Tensor &t) {
-  return reinterpret_cast<E *>(
-      t.mutable_data_ptr<typename Dw1dTorchType<E>::C10>());
+  return static_cast<E *>(t.mutable_data_ptr());
 }
+
+static inline cudaStream_t dw1d_current_stream(const torch::stable::Tensor &x) {
+  void *stream_ptr = nullptr;
+  TORCH_ERROR_CODE_CHECK(
+      aoti_torch_get_current_cuda_stream(x.get_device_index(), &stream_ptr));
+  return static_cast<cudaStream_t>(stream_ptr);
+}
+
+// Zeroed FP32 accumulator for (dW, optional dbias). For float it aliases the
+// caller's output buffers directly; for 16-bit it owns a PyTorch-allocated FP32
+// scratch tensor and down-casts on flush().
+template <typename E> struct Dw1dFp32GradBuf {
+  std::optional<torch::stable::Tensor> scratch;
+  float *dW = nullptr;
+  float *dbias = nullptr;
+  E *out_dW;
+  E *out_dbias;
+  long long weight_count;
+  int channels;
+  cudaStream_t stream;
+
+  Dw1dFp32GradBuf(E *dW_out, E *dbias_out, int k, int c,
+                  const torch::stable::Device &device, cudaStream_t s)
+      : out_dW(dW_out), out_dbias(dbias_out), weight_count((long long)k * c),
+        channels(c), stream(s) {
+    if constexpr (std::is_same_v<E, float>) {
+      dW = dW_out;
+      dbias = dbias_out;
+      cudaMemsetAsync(dW, 0, (size_t)weight_count * sizeof(float), stream);
+      if (dbias)
+        cudaMemsetAsync(dbias, 0, (size_t)channels * sizeof(float), stream);
+    } else {
+      const int64_t total = weight_count + (dbias_out ? channels : 0);
+      scratch = torch::stable::empty({total},
+                                     torch::headeronly::ScalarType::Float,
+                                     std::nullopt, device);
+      dW = dw1d_mptr<float>(*scratch);
+      cudaMemsetAsync(dW, 0, (size_t)total * sizeof(float), stream);
+      dbias = dbias_out ? dW + weight_count : nullptr;
+    }
+  }
+
+  Dw1dFp32GradBuf(const Dw1dFp32GradBuf &) = delete;
+  Dw1dFp32GradBuf &operator=(const Dw1dFp32GradBuf &) = delete;
+
+  void flush() {
+    if constexpr (!std::is_same_v<E, float>) {
+      const long long total = weight_count + (out_dbias ? channels : 0);
+      if (out_dbias)
+        dw1d_cast_gradients<<<(int)((total + 255) / 256), 256, 0, stream>>>(
+            dW, out_dW, weight_count, out_dbias, channels);
+      else
+        dw1d_cast_f32_to<<<(int)((weight_count + 255) / 256), 256, 0, stream>>>(
+            dW, out_dW, weight_count);
+    }
+  }
+};
 
 using Dw1dForwardResult =
     std::tuple<torch::stable::Tensor, std::optional<torch::stable::Tensor>>;
@@ -257,7 +301,9 @@ dw_1d_cuda(const torch::stable::Tensor &x, const torch::stable::Tensor &w,
   torch::stable::Tensor out = torch::stable::empty(
       out_sizes, x_contig.scalar_type(), std::nullopt, x_contig.device());
 
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+  torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
+  cudaStream_t stream = dw1d_current_stream(x);
+
   auto state = dw1d_save(out, activation, save);
   auto bias_contig = dw1d_bias(x, bias);
   const auto act = static_cast<Dw1dActivation>(activation);
@@ -323,14 +369,16 @@ static Dw1dBackwardResult dw_1d_back_cuda(
                   " (D=", D, ", stride=", stride, "), but got ",
                   grad_contig.size(working_dim));
 
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+  torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
+  cudaStream_t stream = dw1d_current_stream(x);
+
   auto state = dw1d_saved(grad, preactivation, activation);
   auto dbias = dw1d_bias_gradient(x, bias_grad);
   const auto act = static_cast<Dw1dActivation>(activation);
 
   Dw1dFp32GradBuf<E> grad_buf(dw1d_mptr<E>(dW),
                               dbias ? dw1d_mptr<E>(*dbias) : nullptr, K, C,
-                              stream);
+                              x_contig.device(), stream);
   route_back<E>(C, sp, rank, K, dw1d_cptr<E>(x_contig), dw1d_cptr<E>(w_contig),
                 dw1d_mptr<E>(dX), grad_buf.dW, dw1d_cptr<E>(grad_contig), N,
                 stream, dw_axis, (int)stride, act,
@@ -366,7 +414,8 @@ static Dw1dForwardResult dw_1d_causal_cuda(
   torch::stable::Tensor out =
       torch::stable::empty(x_contig.sizes(), x_contig.scalar_type(),
                            std::nullopt, x_contig.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+  torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
+  cudaStream_t stream = dw1d_current_stream(x);
   auto state = dw1d_save(out, activation, save);
   auto bias_contig = dw1d_bias(x, bias);
   const auto act = static_cast<Dw1dActivation>(activation);
@@ -419,25 +468,25 @@ static Dw1dBackwardResult dw_1d_causal_back_cuda(
   torch::stable::Tensor dX = torch::stable::empty_like(x_contig);
   torch::stable::Tensor dW = torch::stable::empty_like(w_contig);
   const int sp[2] = {1, L};
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+  torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
+  cudaStream_t stream = dw1d_current_stream(x);
   auto state = dw1d_saved(grad, preactivation, activation);
   auto dbias = dw1d_bias_gradient(x, bias_grad);
   const auto act = static_cast<Dw1dActivation>(activation);
 
   Dw1dFp32GradBuf<E> grad_buf(dw1d_mptr<E>(dW),
                               dbias ? dw1d_mptr<E>(*dbias) : nullptr, K, C,
-                              stream);
+                              x_contig.device(), stream);
   if constexpr (std::is_same_v<E, float>) {
 #if DW1D_DTYPES_F32
     dispatch_dX_f32_causal_mt(C, sp, 2, K, dw1d_cptr<float>(w_contig),
                               dw1d_cptr<float>(grad_contig),
                               dw1d_mptr<float>(dX), N, stream, Dw1dAxis::W, 1,
                               act, state ? dw1d_cptr<float>(*state) : nullptr);
-    dispatch_dW_f32_r_causal_mt(C, sp, 2, K, dw1d_cptr<float>(x_contig),
-                                dw1d_cptr<float>(grad_contig), grad_buf.dW, N,
-                                stream, Dw1dAxis::W, 1, act,
-                                state ? dw1d_cptr<float>(*state) : nullptr,
-                                grad_buf.dbias);
+    dispatch_dW_f32_r_causal_mt(
+        C, sp, 2, K, dw1d_cptr<float>(x_contig), dw1d_cptr<float>(grad_contig),
+        grad_buf.dW, N, stream, Dw1dAxis::W, 1, act,
+        state ? dw1d_cptr<float>(*state) : nullptr, grad_buf.dbias);
 #endif
   } else {
 #if DW1D_DTYPES_FP16 || DW1D_DTYPES_BF16
@@ -445,11 +494,10 @@ static Dw1dBackwardResult dw_1d_causal_back_cuda(
                              dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX), N,
                              stream, Dw1dAxis::W, 1, act,
                              state ? dw1d_cptr<E>(*state) : nullptr);
-    dispatch_dW_h2_r_causal_mt(C, sp, 2, K, dw1d_cptr<E>(x_contig),
-                               dw1d_cptr<E>(grad_contig), grad_buf.dW, N,
-                               stream, Dw1dAxis::W, 1, act,
-                               state ? dw1d_cptr<E>(*state) : nullptr,
-                               grad_buf.dbias);
+    dispatch_dW_h2_r_causal_mt(
+        C, sp, 2, K, dw1d_cptr<E>(x_contig), dw1d_cptr<E>(grad_contig),
+        grad_buf.dW, N, stream, Dw1dAxis::W, 1, act,
+        state ? dw1d_cptr<E>(*state) : nullptr, grad_buf.dbias);
 #endif
   }
   grad_buf.flush();
@@ -494,30 +542,36 @@ static Dw1dForwardResult dw_1d_fused_cuda(
                       w_h_contig.size(1) == C,
                   "Expected w_h to have shape (K, C) matching w_w");
 
-  const int Wout = dw1d_stride_dout(sp[rank - 1], (int)stride_w);
-  const int Hout = dw1d_stride_dout(sp[rank - 2], (int)stride_h);
+  const Dw1dFusedPlanes p =
+      dw1d_fused_planes(C, sp, rank, (int)stride_w, (int)stride_h, N);
   std::vector<int64_t> out_sizes(x_contig.sizes().begin(),
                                  x_contig.sizes().end());
-  out_sizes[rank] = Wout;
-  out_sizes[rank - 1] = Hout;
+  out_sizes[rank] = p.Wout;
+  out_sizes[rank - 1] = p.Hout;
   torch::stable::Tensor out = torch::stable::empty(
       out_sizes, x_contig.scalar_type(), std::nullopt, x_contig.device());
 
   const int SBsel =
-      dw1d_fused_sb(x.get_device_index(),
-                    (long long)sp[rank - 2] * Wout * C * (long long)sizeof(E));
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+      dw1d_fused_sb(x.get_device_index(), (long long)p.mid * sizeof(E));
+  const int slab = p.Neff < SBsel ? (int)p.Neff : SBsel;
+  torch::stable::Tensor mid = torch::stable::empty(
+      {(int64_t)slab * (int64_t)p.mid}, x_contig.scalar_type(), std::nullopt,
+      x_contig.device());
+
+  torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
+  cudaStream_t stream = dw1d_current_stream(x);
   auto state = dw1d_save(out, activation, save);
   auto bias_w_contig = dw1d_bias(x, bias_w);
   auto bias_h_contig = dw1d_bias(x, bias_h);
   const auto act = static_cast<Dw1dActivation>(activation);
 
-  route_fused_wh<E>(C, sp, rank, K, (int)stride_w, (int)stride_h,
-                       dw1d_cptr<E>(x_contig), dw1d_cptr<E>(w_w_contig),
-                       dw1d_cptr<E>(w_h_contig), dw1d_mptr<E>(out), N, stream,
-                       SBsel, act, state ? dw1d_mptr<E>(*state) : nullptr,
-                       bias_w_contig ? dw1d_cptr<E>(*bias_w_contig) : nullptr,
-                       bias_h_contig ? dw1d_cptr<E>(*bias_h_contig) : nullptr);
+  route_fused_wh<E>(C, p, K, (int)stride_w, (int)stride_h,
+                    dw1d_cptr<E>(x_contig), dw1d_cptr<E>(w_w_contig),
+                    dw1d_cptr<E>(w_h_contig), dw1d_mptr<E>(out),
+                    dw1d_mptr<E>(mid), stream, SBsel, act,
+                    state ? dw1d_mptr<E>(*state) : nullptr,
+                    bias_w_contig ? dw1d_cptr<E>(*bias_w_contig) : nullptr,
+                    bias_h_contig ? dw1d_cptr<E>(*bias_h_contig) : nullptr);
   return {out, state};
 }
 
@@ -564,36 +618,51 @@ static Dw1dFusedBackwardResult dw_1d_fused_back_cuda(
                       w_h_contig.size(1) == C,
                   "Expected w_h to have shape (K, C) matching w_w");
 
-  const int Wout = dw1d_stride_dout(sp[rank - 1], (int)stride_w);
-  const int Hout = dw1d_stride_dout(sp[rank - 2], (int)stride_h);
-  STD_TORCH_CHECK(grad_contig.size(rank) == Wout,
-                  "Expected grad's W extent to be ", Wout, " (W=", sp[rank - 1],
-                  ", stride_w=", stride_w, "), but got ",
+  const Dw1dFusedPlanes p =
+      dw1d_fused_planes(C, sp, rank, (int)stride_w, (int)stride_h, N);
+  STD_TORCH_CHECK(grad_contig.size(rank) == p.Wout,
+                  "Expected grad's W extent to be ", p.Wout,
+                  " (W=", sp[rank - 1], ", stride_w=", stride_w, "), but got ",
                   grad_contig.size(rank));
-  STD_TORCH_CHECK(grad_contig.size(rank - 1) == Hout,
-                  "Expected grad's H extent to be ", Hout, " (H=", sp[rank - 2],
-                  ", stride_h=", stride_h, "), but got ",
+  STD_TORCH_CHECK(grad_contig.size(rank - 1) == p.Hout,
+                  "Expected grad's H extent to be ", p.Hout,
+                  " (H=", sp[rank - 2], ", stride_h=", stride_h, "), but got ",
                   grad_contig.size(rank - 1));
 
   const int SB =
-      dw1d_fused_sb(x.get_device_index(),
-                    (long long)sp[rank - 2] * Wout * C * (long long)sizeof(E));
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+      dw1d_fused_sb(x.get_device_index(), (long long)p.mid * sizeof(E));
+  const int slab = p.Neff < SB ? (int)p.Neff : SB;
+  const int64_t mid_elems = (int64_t)slab * (int64_t)p.mid;
+  torch::stable::Tensor mid = torch::stable::empty(
+      {mid_elems}, x_contig.scalar_type(), std::nullopt, x_contig.device());
+  torch::stable::Tensor dmid = torch::stable::empty(
+      {mid_elems}, x_contig.scalar_type(), std::nullopt, x_contig.device());
+
+  torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
+  cudaStream_t stream = dw1d_current_stream(x);
   auto state = dw1d_saved(grad, preactivation, activation);
   auto bias_w_contig = dw1d_bias(x, bias_w);
   auto dbias_w = dw1d_bias_gradient(x, bias_grad_w);
   auto dbias_h = dw1d_bias_gradient(x, bias_grad_h);
   const auto act = static_cast<Dw1dActivation>(activation);
 
+  Dw1dFp32GradBuf<E> grad_w(dw1d_mptr<E>(dW_w),
+                            dbias_w ? dw1d_mptr<E>(*dbias_w) : nullptr, K, C,
+                            x_contig.device(), stream);
+  Dw1dFp32GradBuf<E> grad_h(dw1d_mptr<E>(dW_h),
+                            dbias_h ? dw1d_mptr<E>(*dbias_h) : nullptr, K, C,
+                            x_contig.device(), stream);
+
   route_fused_wh_back<E>(
-      C, sp, rank, K, (int)stride_w, (int)stride_h, dw1d_cptr<E>(x_contig),
+      C, p, K, (int)stride_w, (int)stride_h, dw1d_cptr<E>(x_contig),
       dw1d_cptr<E>(w_w_contig), dw1d_cptr<E>(w_h_contig),
-      dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX), dw1d_mptr<E>(dW_w),
-      dw1d_mptr<E>(dW_h), N, stream, SB, act,
+      dw1d_cptr<E>(grad_contig), dw1d_mptr<E>(dX), grad_w.dW, grad_h.dW,
+      dw1d_mptr<E>(mid), dw1d_mptr<E>(dmid), stream, SB, act,
       state ? dw1d_cptr<E>(*state) : nullptr,
-      bias_w_contig ? dw1d_cptr<E>(*bias_w_contig) : nullptr,
-      dbias_w ? dw1d_mptr<E>(*dbias_w) : nullptr,
-      dbias_h ? dw1d_mptr<E>(*dbias_h) : nullptr);
+      bias_w_contig ? dw1d_cptr<E>(*bias_w_contig) : nullptr, grad_w.dbias,
+      grad_h.dbias);
+  grad_w.flush();
+  grad_h.flush();
   return {dX, dW_w, dW_h, dbias_w, dbias_h};
 }
 
@@ -645,7 +714,8 @@ dw_1d_transposed_cuda(const torch::stable::Tensor &x,
   torch::stable::Tensor out = torch::stable::empty(
       out_sizes, x_contig.scalar_type(), std::nullopt, x_contig.device());
 
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+  torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
+  cudaStream_t stream = dw1d_current_stream(x);
 
   if constexpr (std::is_same_v<E, float>) {
 #if DW1D_DTYPES_F32
@@ -703,9 +773,11 @@ dw_1d_transposed_back_cuda(const torch::stable::Tensor &grad,
                   " for grad extent ", Dfull, " at stride ", stride,
                   ", but got ", x_contig.size(working_dim));
 
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device_index());
+  torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
+  cudaStream_t stream = dw1d_current_stream(x);
 
-  Dw1dFp32GradBuf<E> grad_buf(dw1d_mptr<E>(dW), nullptr, K, C, stream);
+  Dw1dFp32GradBuf<E> grad_buf(dw1d_mptr<E>(dW), nullptr, K, C,
+                              x_contig.device(), stream);
   if constexpr (std::is_same_v<E, float>) {
 #if DW1D_DTYPES_F32
     dispatch_smem_f32_mt(C, sp, rank, K, dw1d_cptr<float>(grad_contig),
