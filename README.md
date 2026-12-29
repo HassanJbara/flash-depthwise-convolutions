@@ -1,10 +1,12 @@
 # Flash Depthwise Convolutions
 
-![comparison between ours and torch](assets/comparison.png)
+![2D FP16 latency comparison between Flash Depthwise and PyTorch](assets/comparison_fp16.png)
 
 These are kernels for applying a 1D depthwise (causal) convolution on *any-D* tensor. In the 2D case it is equivalent to PyTorch's:
 
 ```py
+import torch
+import torch.nn as nn
 from flash_depthwise.modules import DepthwiseConv1d
 
 channels = 32
@@ -14,7 +16,7 @@ stride = 1
 dw = DepthwiseConv1d(channels=channels, kernel_size=kernel, stride=stride).cuda()
 
 dw_torch = nn.Conv2d(in_channels=channels, out_channels=channels, kernel_size=(1, kernel), stride=stride,
-                        padding=(0, (kernel - 1) // 2), groups=channels, bias=True).cuda()
+                     padding=(0, (kernel - 1) // 2), groups=channels, bias=True).cuda()
 
 dw.load_state_dict(dw_torch.state_dict())
 
@@ -24,23 +26,21 @@ out_mod_torch = dw_torch(x)
 print("Difference:", (out_mod2 - out_mod_torch).abs().max())
 ```
 
-In the causal case this is equivalent to [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d) but with support for larger kernels. The standalone operations are available under `flash_depthwise.ops`: `dw_1d`, `dw_1d_causal`, `dw_1d_transposed` and others.
+In the causal case this is equivalent to [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d) but with support for larger kernels. The four functional ops are exported at the package root (`flash_depthwise` / `flash_depthwise.ops`): `dw_1d`, `dw_1d_fused`, `dw_1d_transposed`, and `dw_1d_causal`.
 
 ## Features
 
-- Constant time scaling in kernel size up to a large K, depending on the GPU and precision (see later sections).
-- Support for 1D, 2D, and 3D spatial inputs with easy extension to higher dimensions.
-- Builds can be limited with environment variables for smaller and modular wheels and faster compilations.
-- Causal and non-causal convolution support for language models or similar.
-- PyTorch compatible modules: `DepthwiseConv1d` for the 1D convolution operation itself, `SeparableDepthwiseConv` for a composition of separable 1D convolutions on multiple axes.
-- Loads state dictionaries from equivalent PyTorch depthwise convolution modules.
-- Backward pass support for training.
-- Optional per-channel bias in ordinary, causal, and fused convolutions, including bias gradients.
-- Dtypes: `float32`, `float16`, and `bfloat16`.
+- Near-constant runtime scaling in kernel size up to large `K` (2 to 128), depending on GPU and precision.
+- 2D (`NHWC`) and 3D (`NDHWC`) spatial inputs, plus 1D (`NLC`) for causal convolutions.
+- Full forward and backward passes for training, with `torch.compile` support.
+- PyTorch-compatible modules in `flash_depthwise.modules` (`DepthwiseConv1d`, `DepthwiseConvTranspose1d`, `SeparableDepthwiseConv`, `SeparableDepthwiseConvTranspose`) that accept standard `NCHW`/`NCDHW` tensors (zero-copy when `channels_last` / `channels_last_3d`) and load state dicts from equivalent `nn.Conv*d` modules.
+- Optional per-channel bias, fused `"relu"` / `"silu"` epilogue activations, and weight-space binomial anti-aliasing (`antialias`).
+- Dtypes: `float32`, `float16`, and `bfloat16` (with FP32 accumulation).
+- Configurable builds via environment variables for smaller wheels and faster compilation.
 
 ## Bias
 
-Functional operations remain bias-free unless an optional `[C]` tensor is supplied:
+Functional operations are bias-free unless an optional `(C,)` tensor is supplied:
 
 ```python
 y = dw_1d(x, weight, bias=bias)
@@ -48,129 +48,94 @@ y = dw_1d_causal(tokens, weight, bias=bias)
 y = dw_1d_fused(x, weight_w, weight_h, bias_w=bias_w, bias_h=bias_h)
 ```
 
-Bias must match the input device and dtype. It is added to the FP32 convolution
-accumulator before output rounding and optional activation. Fused passes have
-independent biases, with activation only after the final axis. Bias selection is
-runtime; it does not multiply the generated kernel families.
+Bias must match the input device and dtype. It is added to the FP32 convolution accumulator before output rounding and optional activation. Fused passes have independent biases, with activation only after the final axis.
 
-`DepthwiseConv1d` and `SeparableDepthwiseConv` default to `bias=True`, matching
-PyTorch convolution modules. Use `bias=False` for the previous behavior and for
-strictly loading older bias-free state dictionaries. Module autocast casts bias
-differentiably, just like weights. Transposed operations remain bias-free.
+The module classes default to `bias=True`, matching PyTorch's `nn.Conv*d` modules (pass `bias=False` to disable). Module autocast casts bias differentiably alongside weights. The functional `dw_1d_transposed` op is bias-free; transposed modules apply bias after the kernel.
 
-## Limitations
+## Semantics & Limitations
 
-- Only supports channels-last memory format.
-- Only supports depthwise convolutions (groups must equal the number of channels).
-- Supported strides are 1, 2, 3, 4.
-- Performance tuned for A100 specifically, so performance on other GPUs may vary.
+- **Hardware:** Requires an NVIDIA Ampere or newer GPU (`sm_80+`). Performance is tuned for A100, so speedups on other GPUs may vary.
+- **Memory layout:** Functional ops expect channels-last inputs (`NHWC`/`NDHWC`, or `NLC` for causal) and `(K, C)` weights. Modules expect standard `NCHW`/`NCDHW` tensors and are zero-copy when inputs use `channels_last` / `channels_last_3d`.
+- **Shapes:** Depthwise only (`groups == C`). Supported channels are `C = 3` and multiples of 32 in the compiled range (default `32..256`). Kernel size `K` is in `[2, 128]`; strides are `1, 2, 3, 4` (`dw_1d_causal` uses stride `1`).
+- **Padding:** Fixed zero padding `left = (K - 1) // 2`, `right = K - 1 - left`, with output extent `(D - 1) // S + 1`. At stride `1` this matches PyTorch `padding="same"` for both odd and even `K`. Causal convolutions use `left = K - 1`, `right = 0`.
+- **Non-determinism:** Backward weight gradients (`dW`) accumulate across blocks with `atomicAdd`, so `dW` is not bit-reproducible across runs.
 
 ## Building and Installing
 
-Requirements for just using the kernels is PyTorch 2.10+ and Python 3.10+. Some prebuilt wheels may be available on the releases page. For building from source you additionally need:
+**Requirements:** Linux, NVIDIA Ampere+ GPU (`sm_80+`), Python 3.10+, and PyTorch 2.10+. Prebuilt wheels (built against PyTorch's Stable ABI + Python `abi3`, so one wheel per CUDA version covers Python 3.10+ and PyTorch 2.10+) may be available on the Releases page.
 
-- Ninja
-- Pip's `build`, `setuptools` and `wheel`.
-- CUDA toolkit
-- C++ compiler compatible with your PyTorch installation
-
-You can use the following command to build the wheels with the default flags:
+To build from source, you additionally need `ninja`, `setuptools`, `wheel` (and `build` for wheel builds), the CUDA toolkit, and a C++20-compatible compiler matching your PyTorch install:
 
 ```bash
-TORCH_CUDA_ARCH_LIST="X.X" python -m build -v --wheel --no-isolation
+TORCH_CUDA_ARCH_LIST="8.0" pip install --no-build-isolation -v .
+# Or build a wheel into dist/:
+TORCH_CUDA_ARCH_LIST="8.0" python -m build -v --wheel --no-isolation
 ```
 
-Where `TORCH_CUDA_ARCH_LIST` specifies the CUDA architectures to build for, e.g., "8.0" for Ampere GPUs (not necessary but recommended). After building you can install the wheel produced in the `dist` directory. To control the build process there are multiple helpful flags:
+`TORCH_CUDA_ARCH_LIST` sets the target GPU architectures (e.g. `"8.0"` for A100, `"9.0"` for H100). Before compiling, `setup.py` runs `gen_slices.py` to split template instantiations into parallel translation units and automatically caps `MAX_JOBS` to ~3 GB RAM per job (set `MAX_JOBS` explicitly to override).
 
-- `DW1D_K_MIN` and `DW1D_K_MAX`: Minimum and maximum kernel size to be compiled.
-- `DW1D_K_VALUES`: Optional sparse list of kernel sizes (e.g. `"3 7 15 31"`), compiled one per translation unit; overrides `DW1D_K_MIN`/`DW1D_K_MAX`. Other K values then raise an error at runtime. Useful for fast benchmark builds.
-- `DW1D_C_MIN`, `DW1D_C_STEP`, and `DW1D_C_MAX`: Minimum, step, and maximum of the regular channel walk. The minimum and step must be positive multiples of 32; both default to 32. C=3 is a separate specialization and is always compiled, regardless of `DW1D_C_MIN`. For example, min 64, step 32, max 128 compiles C=3,64,96,128. `DW1D_C_MAX=3` selects only the C=3 specialization.
-- `DW1D_S_VALUES`: Stride values to be supported as a list. Using values larger than 4 is untested.
-- `DW1D_DTYPES`: Data types to be compiled as a list. Options: `f32`, `fp16`, `bf16`.
-- `DW1D_ACTIVATIONS`: Activation functions to be compiled as a list. Options: `relu`, `silu`, `none`.
-- `DW1D_CAUSAL`: Boolean flag to compile causal convolutions or not.
+### Build configuration flags
 
-Before the compilation starts, the script `gen_slices.py` generates the necessary slices for a parallel compilation depending on the specified configuration. Note that compilation runs in parallel and uses a lot of RAM (~64-80 GB). It also takes a while to complete, depending on configuration and number of cores.
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DW1D_K_MIN`, `DW1D_K_MAX` | `2`, `128` | Inclusive kernel size range to compile. |
+| `DW1D_K_VALUES` | *(unset)* | Space/comma-separated sparse list of `K` values (e.g. `"3 7 15 31"`), overriding `K_MIN`/`K_MAX`. |
+| `DW1D_C_MIN`, `DW1D_C_STEP`, `DW1D_C_MAX` | `32`, `32`, `256` | Regular channel walk (multiples of 32). `C=3` is always included (`DW1D_C_MAX=3` builds `C=3` only). |
+| `DW1D_S_VALUES` | `"1 2 3 4"` | Strides to compile. |
+| `DW1D_DTYPES` | `"f32 fp16 bf16"` | Precisions to compile. |
+| `DW1D_ACTIVATIONS` | `"none"` | Extra fused activations to compile (`relu`, `silu`). `none` is always included. |
+| `DW1D_CAUSAL` | `1` | Set to `0` to skip causal kernels. |
+| `MAX_JOBS` | *(auto)* | Parallel ninja compile jobs (defaults to `min(cpus, RAM // 3 GB)`). |
 
-Set `DW1D_C_MIN=64` for package builds, pass `--c-min 64` directly to the generator,
-or use `make slices C_MIN=64`. C=3 remains included in all three cases.
+For a fast local/minimal build (e.g. testing or a specific model):
+
+```bash
+TORCH_CUDA_ARCH_LIST="8.0" DW1D_K_VALUES="3 9 31" DW1D_C_MAX=64 DW1D_S_VALUES="1 2" DW1D_CAUSAL=0 \
+  pip install --no-build-isolation --no-deps -v .
+```
 
 ## Performance
 
-Tests done on an L4 GPU, but should be comparable on an A100. Latencies are average forward + backward iteration times, converted from CUDA-event milliseconds to nanoseconds. The PyTorch column shows the faster of the tested PyTorch implementations; speedup is the PyTorch latency divided by ours.
+Measured on an **NVIDIA A100-SXM4-40GB** (PyTorch 2.15, CUDA 13.2) with L2 cache flush before every timed call. **Best PyTorch** is the fastest of `nn.Conv{2,3}d(groups=C)` across `NCHW`/`NCDHW`, `channels_last`, a transpose-to-W layout trick, and `torch.compile`. See [benchmarks/README.md](benchmarks/README.md) to reproduce or run on another GPU.
 
-### Batched 2D inputs
+### 2D separable (`W → H`), Forward + Backward
 
-**Single precision (FP32)**
+**FP16** (`N=64, H=W=256, C=64`, stride 1)
 
-**N=8 (D=128, C=64, axis=0), forward + backward**
+| K | Best PyTorch (ms) | Separate (ms) | Speedup | Fused (ms) | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 30.76 | 5.00 | **6.15x** | 6.69 | 4.60x |
+| 7 | 40.97 | 5.68 | **7.21x** | 7.85 | 5.22x |
+| 15 | 58.24 | 7.13 | **8.17x** | 9.92 | 5.87x |
+| 31 | 87.07 | 10.45 | **8.33x** | 14.77 | 5.89x |
+| 63 | 147.77 | 17.67 | **8.36x** | 24.42 | 6.05x |
+| 127 | 268.63 | 33.81 | **7.95x** | 44.56 | 6.03x |
 
-| K | Ours (ns) | Best PyTorch (ns) | Speedup | Max error |
-| ---: | ---: | ---: | ---: | ---: |
-| 3 | 658,400 | 260,600 | 0.40x | 0.00e+00 |
-| 7 | 651,200 | 310,100 | 0.48x | 0.00e+00 |
-| 15 | 489,300 | 485,900 | 0.99x | 0.00e+00 |
-| 31 | 367,700 | 749,100 | 2.04x | 0.00e+00 |
-| 63 | 398,500 | 1,345,200 | 3.38x | 0.00e+00 |
-| 127 | 479,400 | 2,381,000 | 4.97x | 0.00e+00 |
+*(BF16 is nearly identical: 6.23x–8.71x; Fused reduces peak extra memory from 1,536–2,048 MB to 1,056 MB.)*
 
-**N=64 (D=128, C=64, axis=0), forward + backward**
+**FP32** (`N=32, H=W=256, C=64`, stride 1)
 
-| K | Ours (ns) | Best PyTorch (ns) | Speedup | Max error |
-| ---: | ---: | ---: | ---: | ---: |
-| 3 | 2,101,100 | 2,568,200 | 1.22x | 0.00e+00 |
-| 7 | 2,079,400 | 2,705,400 | 1.30x | 0.00e+00 |
-| 15 | 2,095,300 | 3,985,400 | 1.90x | 0.00e+00 |
-| 31 | 2,099,000 | 6,069,000 | 2.89x | 0.00e+00 |
-| 63 | 2,723,600 | 10,962,100 | 4.02x | 0.00e+00 |
-| 127 | 3,698,100 | 19,169,100 | 5.18x | 0.00e+00 |
+| K | Best PyTorch (ms) | Separate (ms) | Speedup | Fused (ms) | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 15.66 | 4.50 | **3.48x** | 5.33 | 2.94x |
+| 7 | 20.46 | 4.57 | **4.48x** | 5.41 | 3.78x |
+| 15 | 29.24 | 5.38 | **5.44x** | 6.29 | 4.65x |
+| 31 | 43.67 | 7.22 | **6.05x** | 8.58 | 5.09x |
+| 63 | 75.54 | 11.29 | **6.69x** | 13.23 | 5.71x |
+| 127 | 138.85 | 18.64 | **7.45x** | 21.21 | 6.55x |
 
-**Half precision (FP16)**
+### 3D separable (`W → H → Z`), Forward + Backward
 
-**N=8 (D=128, C=64, axis=0), forward + backward**
+**FP16** (`N=4, Z=H=W=128, C=64`, stride 1)
 
-| K | Ours (ns) | Best PyTorch (ns) | Speedup | Max error |
-| ---: | ---: | ---: | ---: | ---: |
-| 3 | 419,300 | 220,300 | 0.53x | 0.00e+00 |
-| 7 | 405,000 | 294,400 | 0.73x | 0.00e+00 |
-| 15 | 403,800 | 421,500 | 1.04x | 0.00e+00 |
-| 31 | 409,000 | 686,700 | 1.68x | 0.00e+00 |
-| 63 | 426,900 | 1,241,500 | 2.91x | 0.00e+00 |
-| 127 | 442,400 | 2,265,100 | 5.12x | 0.00e+00 |
+| K | Best PyTorch (ms) | Separate (ms) | Speedup | Fused W→H + Z (ms) | Speedup | Dense `Conv3d` (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 140.85 | 14.98 | **9.40x** | 19.59 | 7.19x | 79.44 |
+| 7 | 179.29 | 16.84 | **10.64x** | 23.93 | 7.49x | 1,298.13 |
+| 9 | 191.52 | 17.79 | **10.77x** | 25.37 | 7.55x | 2,597.00 |
+| 15 | 263.74 | 21.23 | **12.43x** | 30.22 | 8.73x | — |
+| 31 | 406.60 | 31.04 | **13.10x** | 45.50 | 8.94x | — |
+| 63 | 689.84 | 52.62 | **13.11x** | 73.81 | 9.35x | — |
+| 127 | 1,280.35 | 99.21 | **12.91x** | 136.08 | 9.41x | — |
 
-**N=64 (D=128, C=64, axis=0), forward + backward**
-
-| K | Ours (ns) | Best PyTorch (ns) | Speedup | Max error |
-| ---: | ---: | ---: | ---: | ---: |
-| 3 | 1,024,100 | 2,076,100 | 2.03x | 0.00e+00 |
-| 7 | 1,023,400 | 2,559,900 | 2.50x | 0.00e+00 |
-| 15 | 1,027,700 | 3,605,200 | 3.51x | 0.00e+00 |
-| 31 | 1,125,000 | 6,008,800 | 5.34x | 0.00e+00 |
-| 63 | 1,594,900 | 10,974,300 | 6.88x | 0.00e+00 |
-| 127 | 2,933,800 | 18,092,300 | 6.17x | 0.00e+00 |
-
-### Batched 3D inputs
-
-**Half precision (FP16), N=8 (D=128, C=64), forward + backward**
-
-**Axis 0**
-
-| K | Ours (ns) | Best PyTorch (ns) | Speedup | Max error |
-| ---: | ---: | ---: | ---: | ---: |
-| 3 | 15,713,200 | 47,938,200 | 3.05x | 0.00e+00 |
-| 7 | 15,793,100 | 56,158,400 | 3.56x | 0.00e+00 |
-| 15 | 15,912,000 | 91,397,400 | 5.74x | 0.00e+00 |
-| 31 | 18,983,600 | 143,226,600 | 7.54x | 0.00e+00 |
-| 63 | 25,449,200 | 254,648,600 | 10.01x | 0.00e+00 |
-| 127 | 45,158,800 | 501,029,400 | 11.09x | 0.00e+00 |
-
-**Axis 1**
-
-| K | Ours (ns) | Best PyTorch (ns) | Speedup | Max error |
-| ---: | ---: | ---: | ---: | ---: |
-| 3 | 16,905,300 | 66,947,200 | 3.96x | 0.00e+00 |
-| 7 | 16,822,800 | 75,104,500 | 4.46x | 0.00e+00 |
-| 15 | 17,185,300 | 110,392,200 | 6.42x | 0.00e+00 |
-| 31 | 19,745,000 | 163,940,400 | 8.30x | 0.00e+00 |
-| 63 | 26,561,400 | 273,506,800 | 10.30x | 0.00e+00 |
-| 127 | 48,372,000 | 518,184,000 | 10.71x | 0.00e+00 |
+*(Note: on lower-bandwidth GPUs such as L4, the L2-slab fused path is typically faster than separate; on A100's high HBM bandwidth, separate is faster while fused still cuts peak activation memory by ~1.5–2x.)*

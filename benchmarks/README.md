@@ -27,6 +27,7 @@ python benchmarks/report.py --results $OUT
 ```
 
 The fused slab size is chosen automatically from the device's L2 size and HBM bandwidth:
+
 - HBM > 1 TB/s (e.g. A100): SB=32, the whole-batch slab.
 - Otherwise: the largest power of two whose W-pass intermediate fits in L2/6.
 
